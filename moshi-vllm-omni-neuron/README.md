@@ -42,7 +42,9 @@ instance, API server and orchestrator process each pinned to their own CPU core:
 | 4 minutes | 80 | yes (4 of 4 runs) | 54-97 / 123-515 ms |
 | 4 minutes | 84 | 2 of 5 runs (the edge) | 55-72 / 518-988 ms on the clean runs |
 | 4 minutes | 88 | yes (2 of 2 runs) | 58-73 / 339-4375 ms |
-| 4 minutes | **92** | **yes (2 of 2 runs)** | **60-102 / 421-1417 ms** |
+| 4 minutes | **92** | **yes (4 of 4 runs)** | **60-102 / 421-1417 ms** |
+| 4 minutes | 96 | yes (2 of 2 runs) | 132-144 / 289-429 ms *(+80 ms audio latency, see below)* |
+| 4 minutes | **100** | **yes (2 of 2 runs)** | **142-163 / 379-1343 ms** *(+80 ms audio latency, see below)* |
 
 How the rows were reached:
 - **60 and 64 sessions:** host-side changes in our stage-0 path.
@@ -59,13 +61,24 @@ How the rows were reached:
 - **88 and 92 sessions:** `MOSHI_DEP_FUSED=1` runs the whole depth transformer of a frame in one NKI launch: all 8
   codebook steps, their output heads, exact top-k sampling and the next code's embedding. That takes another ~5 ms off
   the step.
+- **96 and 100 sessions, with a latency trade-off:** `MOSHI_DEFER_DEC=1` decodes each frame's audio on the
+  accelerator while the host prepares the next step. The accelerator used to sit idle ~12 ms per step during that
+  time. The decoded audio is sent with the next step.
 
-Above 92 the limit is the device step: about 65-68 ms of each 80 ms frame, plus the host work around it.
+> **Trade-off: the 96- and 100-session results add one frame (80 ms) of audio latency.**
+> - Per-frame response latency p50 is ~130-160 ms instead of ~60-100 ms.
+> - Text timing and speech quality are unchanged (Whisper WER median 0.105 at 96 sessions).
+> - If that latency matters for your conversation design, run without `MOSHI_DEFER_DEC`: **92 sessions** is the
+>   maximum then.
+
+Above 100 sessions the limit is the device step plus the host work around it.
 
 Quality:
 - Teacher-forced against the fp32 reference: text 99.3 %, audio codes 97.8 % (same with and without the fused depth
   transformer).
 - Whisper's transcript of the generated speech vs the model's own text, WER mean / median:
+  - 0.126 / 0.105 at 96 sessions (deferred decode; one outlier session scored 0.42 on one Whisper pass and 0.26
+    on a second);
   - 0.100 / 0.094 at 88 sessions (fused depth transformer);
   - 0.110 / 0.105 at 84;
   - 0.118 / 0.114 at 40 sessions with a BF16 KV cache.
