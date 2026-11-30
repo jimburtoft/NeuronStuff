@@ -53,7 +53,8 @@ instance, API server and orchestrator process each pinned to their own CPU core:
 | 4 minutes | 88 | yes (2 of 2 runs) | 58-73 / 339-4375 ms |
 | 4 minutes | **92** | **yes (4 of 4 runs)** | **60-102 / 421-1417 ms** |
 | 4 minutes | 96 | yes (2 of 2 runs) | 132-144 / 289-429 ms *(+80 ms audio latency, see below)* |
-| 4 minutes | **100** | **yes (2 of 2 runs)** | **142-163 / 379-1343 ms** *(+80 ms audio latency, see below)* |
+| 4 minutes | 100 | yes (2 of 2 runs) | 142-163 / 379-1343 ms *(+80 ms audio latency, see below)* |
+| 4 minutes | **104** | **yes (3 of 3 runs)** | **148-346 / 522-638 ms** *(+80 ms audio latency, see below)* |
 
 How the rows were reached:
 - **60 and 64 sessions:** host-side changes in our stage-0 path.
@@ -74,20 +75,29 @@ How the rows were reached:
   accelerator while the host prepares the next step. The accelerator used to sit idle ~12 ms per step during that
   time. The decoded audio is sent with the next step.
 
-> **Trade-off: the 96- and 100-session results add one frame (80 ms) of audio latency.**
+- **104 sessions:** two more changes.
+  - An attention-kernel change writes the current token's value vector for 8-10 sessions with one memory transfer
+    instead of one per session. The outputs are bit-for-bit identical, and the model step at full load is ~4.5 ms
+    shorter.
+  - Each step's audio and text for all sessions go from the Neuron workers to the server as one packed tensor pair
+    instead of ~300 small tensors (~10 ms -> ~1 ms of serialization per step).
+  - Both are for the upcoming vLLM-Omni stack and will be published with it.
+
+> **Trade-off: the 96- to 104-session results add one frame (80 ms) of audio latency.**
 > - Per-frame response latency p50 is ~130-160 ms instead of ~60-100 ms.
 > - Text timing and speech quality are unchanged.
 >   - The audio is bit-for-bit the same as without the flag, one step later (checked on 24 sessions x 30 frames).
->   - Whisper WER median 0.105 at 96 sessions and 0.100 at 100 sessions.
+>   - Whisper WER median 0.105 at 96 sessions, 0.100 at 100 and 0.092 at 104.
 > - If that latency matters for your conversation design, run without `MOSHI_DEFER_DEC`: **92 sessions** is the
 >   maximum then.
 
-Above 100 sessions the limit is the device step plus the host work around it.
+Above 104 sessions the limit is the device step plus the host work around it (108 does not keep up).
 
 Quality:
 - Teacher-forced against the fp32 reference: text 99.3 %, audio codes 97.8 % (same with and without the fused depth
   transformer).
 - Whisper's transcript of the generated speech vs the model's own text, WER mean / median:
+  - 0.092 / 0.092 at 104 sessions (attention-kernel change + packed responses);
   - 0.098 / 0.100 at 100 sessions (deferred decode);
   - 0.126 / 0.105 at 96 sessions (deferred decode; one outlier session scored 0.42 on one Whisper pass and 0.26
     on a second);
