@@ -76,7 +76,9 @@ How the rows were reached:
 
 > **Trade-off: the 96- and 100-session results add one frame (80 ms) of audio latency.**
 > - Per-frame response latency p50 is ~130-160 ms instead of ~60-100 ms.
-> - Text timing and speech quality are unchanged (Whisper WER median 0.105 at 96 sessions).
+> - Text timing and speech quality are unchanged.
+>   - The audio is bit-for-bit the same as without the flag, one step later (checked on 24 sessions x 30 frames).
+>   - Whisper WER median 0.105 at 96 sessions and 0.100 at 100 sessions.
 > - If that latency matters for your conversation design, run without `MOSHI_DEFER_DEC`: **92 sessions** is the
 >   maximum then.
 
@@ -86,6 +88,7 @@ Quality:
 - Teacher-forced against the fp32 reference: text 99.3 %, audio codes 97.8 % (same with and without the fused depth
   transformer).
 - Whisper's transcript of the generated speech vs the model's own text, WER mean / median:
+  - 0.098 / 0.100 at 100 sessions (deferred decode);
   - 0.126 / 0.105 at 96 sessions (deferred decode; one outlier session scored 0.42 on one Whisper pass and 0.26
     on a second);
   - 0.100 / 0.094 at 88 sessions (fused depth transformer);
