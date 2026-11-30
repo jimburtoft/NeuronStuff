@@ -28,6 +28,15 @@ in the PersonaPlex reference; voice + persona prompt per session; sessions arriv
 Above 40 sessions the limit is the vLLM-Omni API server process on the host, not the Trainium device (which keeps
 up with 44-48 sessions at this point).
 
+The device-side settings below also work on this released stack, but do not raise the session count, since the host
+API process is the limit here.
+- Settings: `MOSHI_DEP_NKI_MINB=1 MOSHI_DEP_FUSED=1 MOSHI_KV_BLOCK=12 MOSHI_CTX_BUCKETS=768`, optionally
+  `MOSHI_DEFER_DEC=1`.
+- Re-measured 2026-11-30:
+  - 40 sessions pass with and without `MOSHI_DEFER_DEC` (p50 53-65 / p99 501 ms without; 134-144 / 215 ms with,
+    the +80 ms audio trade-off described below);
+  - 48 sessions fail either way.
+
 **With upcoming vLLM-Omni** (its unified full-duplex framework, pending duplex CPU fixes and the option to run the
 duplex orchestrator in its own process) and the same Neuron workers, on a trn2.3xlarge, benchmark client on the same
 instance, API server and orchestrator process each pinned to their own CPU core:
