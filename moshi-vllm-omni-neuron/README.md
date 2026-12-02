@@ -93,6 +93,16 @@ How the rows were reached:
 
 Above 104 sessions the limit is the device step plus the host work around it (108 does not keep up).
 
+**Reliability on the upcoming vLLM-Omni stack** (2026-12-02, same instance and configuration):
+- 84 concurrent sessions of 10-minute conversations, back to back for 1 hour (577 conversations): no errors, 99.98 % of
+  frames on time, latency p50 ~135 ms, with no drift in latency or memory over the hour. The same with 4-minute
+  conversations (1315 conversations) and with random 5 s - 10 min conversations including abrupt client disconnects.
+- Output after 2000+ churned sessions is bit-identical to a fresh server (no state carried between sessions).
+- Capacity depends on conversation length: 104 sessions for conversations up to ~4 minutes, ~96 for 10-minute ones.
+  Sessions admitted above real-time capacity slow every session down, so set the session limit to the real-time
+  capacity (`MOSHI_MAX_SESSIONS`); sessions beyond it are rejected with a clear error.
+- These results include host-side fixes in our integration, which will be published with the upcoming vLLM-Omni stack.
+
 Quality:
 - Teacher-forced against the fp32 reference: text 99.3 %, audio codes 97.8 % (same with and without the fused depth
   transformer).
