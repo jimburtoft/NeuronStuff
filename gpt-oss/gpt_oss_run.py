@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Run GPT-OSS-20B on Trainium2 with vLLM + vllm-neuron (Neuron SDK 2.33).
+"""Run GPT-OSS-20B on Trainium2 with vLLM + vllm-neuron (Neuron SDK 2.34).
 
-Uses the public SDK 2.33 DLAMI ("Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0 20261020")
-with the two GPT-OSS branches installed (README.md, step 2):
-    jimburtoft/vllm-neuron@gptoss-trn2-perf-0.29
-    jimburtoft/nki-library@gptoss-trn2-perf-2.33
+Uses the Neuron SDK 2.34 DLAMI (multi-framework, Ubuntu 24.04) with the two GPT-OSS branches
+installed (README.md, step 2):
+    jimburtoft/vllm-neuron@gptoss-trn2-perf-0.32
+    jimburtoft/nki-library@gptoss-trn2-perf-2.34
 
 Usage:
-    source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0/bin/activate
+    source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
     python gpt_oss_run.py
 
-The first run compiles for about 25-50 minutes. Run it in tmux or screen.
+The first run compiles for about 35-60 minutes. Run it in tmux or screen.
 """
 import os
 import sys
+
+# vllm-neuron 0.32 defaults to LNC=1 (8 logical cores, two per HBM bank), where the TP=4 FP8 model
+# does not fit. Use LNC=2 (4 logical cores). Must be set before vLLM starts the Neuron runtime.
+os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
 
 from vllm import LLM, SamplingParams
 
@@ -31,11 +35,11 @@ try:
     import vllm_neuron.vllm.platform as _platform
     from nkilib.core.moe.moe_tkg import selective_expert_impl as _kernels
 except ImportError as e:
-    sys.exit(f"{e}\nActivate the SDK 2.33 vLLM environment first (see the usage line above).")
+    sys.exit(f"{e}\nActivate the SDK 2.34 vLLM environment first (see the usage line above).")
 if not hasattr(_platform.NeuronPlatform, "_cap_memory_for_gpt_oss_fp8"):
     sys.exit(
         "The stock vllm-neuron plugin is installed, not the GPT-OSS branch. Install it with:\n"
-        '  pip install --no-deps --force-reinstall "git+https://github.com/jimburtoft/vllm-neuron.git@gptoss-trn2-perf-0.29"'
+        '  pip install --no-deps --force-reinstall "git+https://github.com/jimburtoft/vllm-neuron.git@gptoss-trn2-perf-0.32"'
     )
 import inspect
 
@@ -51,7 +55,7 @@ if not (
         "WARNING: stock or older NKI Library kernels. FP8 decode gives wrong output at 33-64 concurrent\n"
         "requests with them (max_num_seqs is 64 here), and prefill keeps a BF16 copy (half the KV cache).\n"
         "Install the current kernels:\n"
-        '  pip install --no-deps --force-reinstall "git+https://github.com/jimburtoft/nki-library.git@gptoss-trn2-perf-2.33"\n'
+        '  pip install --no-deps --force-reinstall "git+https://github.com/jimburtoft/nki-library.git@gptoss-trn2-perf-2.34"\n'
         "  rm -rf ~/.cache/neuron_libtorch",
         file=sys.stderr,
     )
