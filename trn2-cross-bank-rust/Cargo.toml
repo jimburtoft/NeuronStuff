@@ -1,0 +1,42 @@
+[package]
+name = "trn2-cross-bank"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "Cross-HBM-bank weight placement on Trainium2 from Rust, on the stock Neuron runtime"
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "bank_map"
+path = "src/bin/bank_map.rs"
+
+[[bin]]
+name = "bank_matrix"
+path = "src/bin/bank_matrix.rs"
+
+[[bin]]
+name = "shared_neff"
+path = "src/bin/shared_neff.rs"
+
+[[bin]]
+name = "replicate"
+path = "src/bin/replicate.rs"
+
+[[bin]]
+name = "striped_gather"
+path = "src/bin/striped_gather.rs"
+
+[[bin]]
+name = "peer_read"
+path = "src/bin/peer_read.rs"
+
+[[bin]]
+name = "one_copy_per_die"
+path = "src/bin/one_copy_per_die.rs"
+
+[profile.release]
+debug = false
