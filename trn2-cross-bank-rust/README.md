@@ -36,7 +36,8 @@ its own die. To use weights stored on the other die, copy them first (`replicate
 
 - trn2 instance (tested on trn2.3xlarge, one device, 4 HBM banks).
 - Neuron SDK 2.34: driver 2.32.6, `aws-neuronx-runtime-lib` 2.36.8; `neuronx-cc` 2.29 (only to
-  build the test NEFFs). Use the SDK 2.34 Deep Learning AMI (Neuron, Ubuntu 24.04).
+  build the test NEFFs). Tested on *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203*,
+  which has all of these preinstalled.
 - Rust 1.80 or newer (`curl https://sh.rustup.rs -sSf | sh -s -- -y`). The only dependency is
   `libc`. `libnrt` is opened with `dlopen` at run time.
 
@@ -63,7 +64,7 @@ ordinary device tensors that you can place, copy and swap. A model with weights 
 constants can't do any of this.
 
 ```bash
-source /opt/aws_neuronx_venv_pytorch_inference_vllm_*/bin/activate   # any venv with neuronx-cc
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate   # any 2.34 venv with neuronx-cc
 python3 scripts/make_neff.py --out neffs/small.neff                                   # 32 x [1024,1024] bf16 = 64 MiB
 python3 scripts/make_neff.py --out neffs/skew.neff --layers 48 --dim 2048 --skew      # 448 MiB, uneven tensor sizes
 deactivate
@@ -93,7 +94,7 @@ NEURON_LOGICAL_NC_CONFIG=1 $B/one_copy_per_die --neff neffs/small.neff    # LNC=
 `nrt_init` claims every visible NeuronCore. Run one example at a time and make sure nothing else
 holds the device.
 
-## Results (trn2.3xlarge, SDK 2.34 runtime 2.36.8.0, driver 2.32.6.0, LNC=2 unless noted)
+## Results (trn2.3xlarge, SDK 2.34 DLAMI 20261203: runtime 2.36.8.0, driver 2.32.6.0, LNC=2 unless noted)
 
 ### `bank_map`
 
