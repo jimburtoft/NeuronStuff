@@ -1,10 +1,10 @@
 # Running GPT-OSS-20B on Trainium2 with vLLM + vllm-neuron (Neuron SDK 2.34)
 
-For the **Neuron SDK 2.34 DLAMI** (multi-framework, Ubuntu 24.04), with vllm 0.32.0 and vllm-neuron
-0.32.0.1.3.0. Measured on `trn2.3xlarge` on 2026-12-04 with the public SDK 2.34 packages: driver
-2.32.6.0, runtime 2.36.8.0, vllm-neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866.0, nki 0.8.0. The 2.34
-DLAMI was not yet published then, so the test machine was an SDK 2.33.1 DLAMI upgraded to those
-packages, in a venv at the 2.34 DLAMI's path. Every command below was run as written.
+Tested on Trainium2 with the public **Neuron SDK 2.34 DLAMI**
+(`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`): vllm 0.32.0, vllm-neuron 0.32.0.1.3.0,
+driver 2.32.6.0, runtime 2.36.8.0, neuronx-cc 2.29.16866.0, nki 0.8.0. Every command below was re-run as written
+on a fresh `trn2.3xlarge` from that DLAMI on 2026-12-05. The detailed measurements in this guide are from
+2026-12-04, on the same 2.34 packages installed on an older DLAMI.
 
 For SDK 2.33 (vllm-neuron 0.29), use the
 [2.33 version of this guide](https://github.com/jimburtoft/NeuronStuff/blob/3607426/gpt-oss/README.md).
@@ -36,21 +36,30 @@ Compared with the DLAMI's stock plugin (BF16), same instance:
 | Setting | Value |
 |---|---|
 | Instance type | `trn2.3xlarge` (1 Trainium2 device, 4 logical NeuronCores at LNC=2) |
-| AMI | **Deep Learning AMI Neuron (Ubuntu 24.04), SDK 2.34.0** (multi-framework) |
+| AMI name | **`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`** |
+| Neuron SDK | **2.34** |
 | Disk | **300 GB gp3** minimum (600 GB if you keep several compile caches) |
 
-`trn2` instances need a **Capacity Block**.
+`trn2` instances need a **Capacity Block** (or Spot, where it is offered).
 
-Find the AMI ID for your region:
+AMI IDs (verified 2026-12-05):
+
+| Region | AMI ID |
+|---|---|
+| us-east-1 (N. Virginia) | `ami-0eb873e0a67ff2520` |
+| us-east-2 (Ohio) | `ami-0b114be441c84875d` |
+| us-west-2 (Oregon) | `ami-00e8f7fb2071b6851` |
+| sa-east-1 (São Paulo) | `ami-0d7c0026cc97e9528` |
+| ap-southeast-4 (Melbourne) | `ami-0574f84ec46def748` |
+| ap-south-2 (Hyderabad) | `ami-03bcc406cad04e648` |
+
+Any other region:
 
 ```bash
-aws ssm get-parameter --region <REGION> \
-  --name /aws/service/neuron/dlami/multi-framework/ubuntu-24.04/latest/image_id \
-  --query Parameter.Value --output text
+aws ec2 describe-images --owners amazon --region <REGION> \
+  --filters "Name=name,Values=Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203" \
+  --query 'Images[*].[ImageId,Name]' --output table
 ```
-
-`latest` gives the newest multi-framework DLAMI. Check that its description says SDK 2.34:
-`aws ec2 describe-images --region <REGION> --image-ids <AMI_ID> --query 'Images[0].Description'`.
 
 ### Add swap first
 
@@ -119,7 +128,7 @@ Versions in the environment after the install:
 | nki | `0.8.0` |
 | NKI Library | branch `gptoss-trn2-perf-2.34` |
 | neuronx-cc | `2.29.16866.0` |
-| torch | `2.13.0` |
+| torch | `2.13.0+cpu` |
 | Neuron driver / runtime | `2.32.6.0` / `2.36.8.0` |
 
 ---
@@ -157,7 +166,7 @@ vllm serve ~/models/gpt-oss-20b \
 **`NEURON_LOGICAL_NC_CONFIG=2` is required.** vllm-neuron 0.32 defaults to LNC=1 (8 logical cores, two per
 HBM bank). There, the TP=4 FP8 model does not fit and the server fails at load with `nrt_tensor_allocate status=4`.
 
-**The first start compiles for about 35-60 minutes** (56 minutes on a fresh trn2.3xlarge in our run). Run it in
+**The first start compiles for about 35-60 minutes** (53 minutes on a fresh trn2.3xlarge from the 2.34 DLAMI). Run it in
 `tmux` or `screen`. Later starts reuse the compile cache (`~/.cache/neuron_libtorch`). The server is ready
 when the log shows `Application startup complete`.
 
@@ -314,6 +323,10 @@ Output tokens/s (decode step p50):
 and the same buckets. It has no FP8 path for GPT-OSS on Trainium2.
 
 Every run in this guide: no out-of-bounds errors, no engine hangs, no tracebacks in the server log.
+
+Re-run on a fresh trn2.3xlarge from the 2.34 DLAMI (2026-12-05), following steps 1-4 as written: 663 / 1,293 tokens/s
+at 128-token prompts, 612 / 1,114 at 512 and 299 / 382 at 4,000 (16 / 64 concurrent requests), all within 2 % of
+the table above; GSM8K-CoT 0.884; `gpt_oss_run.py` ran cleanly.
 
 Model Runner V1 (`VLLM_USE_V2_MODEL_RUNNER=0`) gives the same speed: 673 / 1,331 tokens/s at 128-token prompts
 and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
