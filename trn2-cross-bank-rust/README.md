@@ -22,6 +22,8 @@ Every example checks its output bit-for-bit against a reference and exits non-ze
 
 ## What changed in SDK 2.34
 
+![Cross-bank copy and execute before and after SDK 2.34](images/overview.svg)
+
 | | SDK 2.33 and earlier (runtime 2.35) | **SDK 2.34 (runtime 2.36)** |
 |---|---|---|
 | `nrt_tensor_copy` between two banks | refused: `Tensors must be allocated on same HBM` | **works for any two banks on one device, including across dies** |
@@ -98,6 +100,8 @@ holds the device.
 
 ### `bank_map`
 
+![Logical core to HBM bank mapping on trn2 at LNC=2](images/bank_map.svg)
+
 At LNC=2 the mapping is a permutation, not identity. Always decide "same bank" and "same die" from
 `nrt_tensor_get_device_allocation_info` (bank index, and bit 47 of the physical address for the
 die), never from the core number.
@@ -114,11 +118,13 @@ At LNC=1 there are 8 cores, two per bank (vnc 0,1 -> hbm2; 2,3 -> hbm3; 4,5 -> h
 
 ### `bank_matrix`: every pair copies, at the same speed
 
+![Copy bandwidth between every pair of HBM banks](images/bank_matrix.svg)
+
 64 MiB per copy, median of 5:
 
 ```
-hbm0 -> hbm1   cross-bank           2.52     26.6  MATCH
-hbm0 -> hbm2   cross-DIE            2.52     26.6  MATCH
+hbm0 -> hbm1   cross-bank           2.526     26.57  MATCH
+hbm0 -> hbm2   cross-DIE            2.522     26.61  MATCH
 ...
 16/16 pairs copied and verified byte-exact
 ```
@@ -127,31 +133,37 @@ All 16 pairs run at 26.5-26.8 GB/s. Crossing the die costs nothing measurable on
 
 ### `shared_neff`: switching models without reloading
 
+![One loaded NEFF serving eight resident models](images/shared_neff.svg)
+
 8 models, 64 MiB of weights each, one loaded NEFF:
 
 | per request (switch + execute), median | ms |
 |---|---|
-| resident: select a pre-built tensor set | **0.26** |
-| reload the NEFF and write the weights from host | 12.2 |
+| resident: select a pre-built tensor set | **0.27** |
+| reload the NEFF and write the weights from host | 12.9 |
 
-That is **47x** faster. The cost is HBM, since every resident model's weights stay on the device.
+That is **48.6x** faster. The cost is HBM, since every resident model's weights stay on the device.
 If a model is used once and evicted, reloading is the right choice.
 
 ### `replicate`: host once, then device-to-device
 
+![Host write to one bank, then device-to-device copies to the other three](images/replicate.svg)
+
 | step | | |
 |---|---|---|
-| host -> one bank | 64 MiB | 12.4 GB/s (PCIe) |
-| that bank -> the other 3 banks | 192 MiB in 8.5 ms | **23.6 GB/s** (device to device) |
-| 4 cores, each from its own bank | bit-identical | 15,350 executes/s aggregate |
+| host -> one bank | 64 MiB | 12.5 GB/s (PCIe) |
+| that bank -> the other 3 banks | 192 MiB in 8.6 ms | **23.5 GB/s** (device to device) |
+| 4 cores, each from its own bank | bit-identical | 15,210 executes/s aggregate |
 
 ### `striped_gather`: one copy per device instead of one per bank
+
+![A model striped across four banks and gathered into one](images/striped_gather.svg)
 
 A 448 MiB model with uneven tensor sizes, striped largest-first so that each bank holds exactly
 25.0 % of the bytes:
 
 ```
-gather into hbm2 (vnc 0): 448.0 MiB in 18.1 ms = 25.95 GB/s  (336.0 MiB crossed banks)
+gather into hbm2 (vnc 0): 448.0 MiB in 18.1 ms = 25.89 GB/s  (336.0 MiB crossed banks)
 gathered model output == directly written model output: IDENTICAL
 HBM per model: striped 448.0 MiB vs 1792.0 MiB for a copy in every bank
 ```
@@ -163,12 +175,14 @@ gather time.
 
 ### `peer_read`: read weights in place from the die-mate bank
 
+![Executing with weights in the local, die-mate and other-die banks](images/peer_read.svg)
+
 Model on vnc 0 (hbm2, die1), 64 MiB of weights:
 
 ```
 bank   relation      exec ms  vs local  output
-hbm2   local          0.2582    1.000x  reference
-hbm3   same die       0.3712    1.438x  IDENTICAL
+hbm2   local          0.2614    1.000x  reference
+hbm3   same die       0.3740    1.431x  IDENTICAL
 hbm1   other die           -         -  REFUSED (nrt_execute on vnc 0: rc=2 NRT_INVALID)
 hbm0   other die           -         -  REFUSED (nrt_execute on vnc 0: rc=2 NRT_INVALID)
 ```
@@ -181,13 +195,15 @@ lnc 0 (HBM 2), whose DMA engines cannot reach that HBM` for each tensor.
 
 ### `one_copy_per_die`: every core served from two copies
 
+![Eight cores served from two weight copies, one per die](images/one_copy_per_die.svg)
+
 One host write to die 1, one 64 MiB device-to-device copy to die 0 (2.9 ms, 23.4 GB/s), then every
 core binds the copy on its own die:
 
 | LNC | cores served | copies | banks with no weights | aggregate |
 |---|---|---|---|---|
-| 2 | 4/4 bit-identical | 2 | hbm0, hbm3 | 8,690 executes/s |
-| 1 | 8/8 bit-identical | 2 | hbm0, hbm3 | 14,960 executes/s |
+| 2 | 4/4 bit-identical | 2 | hbm0, hbm3 | 8,645 executes/s |
+| 1 | 8/8 bit-identical | 2 | hbm0, hbm3 | 14,964 executes/s |
 
 That's half the weight memory of a copy per bank (4x less than a copy per core at LNC=1). At LNC=1
 the cores reading from the die-mate bank run slower than the cores reading their own bank, because
@@ -238,4 +254,5 @@ src/bin/striped_gather.rs
 src/bin/peer_read.rs
 src/bin/one_copy_per_die.rs
 scripts/make_neff.py           StableHLO matmul chain -> NEFF via neuronx-cc
+images/*.svg                   README diagrams (regenerate with python3 images/make_diagrams.py)
 ```

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="500" viewBox="0 0 940 500">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="30" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1f2933" text-anchor="middle" font-weight="bold">shared_neff: one loaded NEFF, many models, switch by tensor set</text>
+<rect x="80" y="70" width="300" height="80" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="230" y="100" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">core vnc 0</text>
+<text x="230" y="125" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">NEFF loaded ONCE (the program)</text>
+<rect x="80" y="200" width="300" height="190" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="92" y="222" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2: 8 models resident</text>
+<rect x="94" y="238" width="62" height="58" rx="5" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="125" y="264" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 0</text>
+<text x="125" y="282" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="164" y="238" width="62" height="58" rx="5" fill="#f08c00" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="195" y="264" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 1</text>
+<text x="195" y="282" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="234" y="238" width="62" height="58" rx="5" fill="#7048e8" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="265" y="264" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 2</text>
+<text x="265" y="282" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="304" y="238" width="62" height="58" rx="5" fill="#0ca678" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="335" y="264" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 3</text>
+<text x="335" y="282" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="94" y="310" width="62" height="58" rx="5" fill="#e8590c" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="125" y="336" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 4</text>
+<text x="125" y="354" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="164" y="310" width="62" height="58" rx="5" fill="#1098ad" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="195" y="336" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 5</text>
+<text x="195" y="354" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="234" y="310" width="62" height="58" rx="5" fill="#c2255c" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="265" y="336" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 6</text>
+<text x="265" y="354" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="304" y="310" width="62" height="58" rx="5" fill="#5c940d" stroke="none" stroke-width="1.5" opacity="0.55"/>
+<text x="335" y="336" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">model 7</text>
+<text x="335" y="354" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="white" text-anchor="middle" font-weight="normal">64 MiB</text>
+<rect x="161" y="307" width="68" height="64" rx="7" fill="none" stroke="#1f2933" stroke-width="2.5" opacity="1"/>
+<path d="M195,304 C196,180 230,190 230,156" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<text x="255" y="168" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#2f9e44" text-anchor="start" font-weight="bold">request for model 5:</text>
+<text x="255" y="186" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#2f9e44" text-anchor="start" font-weight="normal">bind its tensor set, execute</text>
+<rect x="520" y="70" width="340" height="80" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1" stroke-dasharray="6 4"/>
+<text x="690" y="100" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">the alternative: per request</text>
+<text x="690" y="125" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">nrt_load the NEFF again</text>
+<rect x="520" y="200" width="340" height="80" rx="6" fill="#f1f3f5" stroke="#868e96" stroke-width="1.5" opacity="1"/>
+<text x="690" y="232" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">host memory</text>
+<text x="690" y="256" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">write 64 MiB of weights over PCIe</text>
+<path d="M690,196 L690,158" fill="none" stroke="#868e96" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-868e96)"/>
+<text x="520" y="315" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">per request, switch + execute (median)</text>
+<rect x="520" y="325" width="3.9125029139793304" height="22" rx="3" fill="#2f9e44" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="531.9125029139793" y="341" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">0.27 ms resident switch</text>
+<rect x="520" y="359" width="190.0" height="22" rx="3" fill="#868e96" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="718.0" y="375" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">12.87 ms reload + write</text>
+<text x="470" y="470" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="middle" font-weight="normal">48.6x faster per request. The cost is HBM: every resident model's weights stay on the device.</text>
+</svg>

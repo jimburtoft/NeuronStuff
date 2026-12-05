@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="480" viewBox="0 0 940 480">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="30" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1f2933" text-anchor="middle" font-weight="bold">striped_gather: store a model once across the device, gather it on demand</text>
+<rect x="30" y="50" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="44" y="72" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 0</text>
+<rect x="480" y="50" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="494" y="72" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 1</text>
+<rect x="50.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="135.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="135.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 3</text>
+<rect x="50" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="60" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm0</text>
+<text x="135.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">25% of the bytes</text>
+<rect x="240.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="325.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="325.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 2</text>
+<rect x="240" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="250" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm1</text>
+<text x="325.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">25% of the bytes</text>
+<rect x="500.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="585.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 0</text>
+<rect x="500" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="510" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2</text>
+<rect x="690.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="775.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="775.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 1</text>
+<rect x="690" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="700" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm3</text>
+<text x="775.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">25% of the bytes</text>
+<rect x="60.0" y="182" width="150.0" height="26" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="135.0" y="200.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">quarter 1</text>
+<rect x="250.0" y="182" width="150.0" height="26" rx="3" fill="#f08c00" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="325.0" y="200.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">quarter 2</text>
+<rect x="510.0" y="182" width="150.0" height="26" rx="3" fill="#7048e8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="200.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">quarter 3</text>
+<rect x="700.0" y="182" width="150.0" height="26" rx="3" fill="#0ca678" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="775.0" y="200.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">quarter 4</text>
+<rect x="510.0" y="214" width="34.5" height="22" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<rect x="547.5" y="214" width="34.5" height="22" rx="3" fill="#f08c00" stroke="none" stroke-width="1.5" opacity="1"/>
+<rect x="585.0" y="214" width="34.5" height="22" rx="3" fill="#7048e8" stroke="none" stroke-width="1.5" opacity="1"/>
+<rect x="622.5" y="214" width="34.5" height="22" rx="3" fill="#0ca678" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="248" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">gathered model</text>
+<path d="M585.0,154 L585.0,136" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<path d="M775.0,252 C775.0,325 615.0,325 615.0,258" fill="none" stroke="#0ca678" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-0ca678)"/>
+<path d="M325.0,252 C325.0,370 575.0,370 575.0,258" fill="none" stroke="#f08c00" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-f08c00)"/>
+<path d="M135.0,252 C135.0,415 545.0,415 545.0,258" fill="none" stroke="#4263eb" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-4263eb)"/>
+<text x="470" y="402" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">448 MiB gathered in 18.1 ms (25.9 GB/s), output identical to a directly written copy</text>
+<text x="470" y="426" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">HBM per model: 448 MiB striped vs 1,792 MiB with a full copy in every bank (about 4x more models resident)</text>
+<text x="470" y="448" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">Balance stripes by bytes (largest tensor first into the emptiest bank), not round-robin by tensor index.</text>
+</svg>

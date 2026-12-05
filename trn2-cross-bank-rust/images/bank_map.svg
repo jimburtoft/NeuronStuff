@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="330" viewBox="0 0 940 330">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="30" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1f2933" text-anchor="middle" font-weight="bold">bank_map: which bank and die backs each core (trn2.3xlarge, LNC=2)</text>
+<rect x="30" y="50" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="44" y="72" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 0</text>
+<rect x="480" y="50" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="494" y="72" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 1</text>
+<rect x="50.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="135.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="135.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 3</text>
+<rect x="50" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="60" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm0</text>
+<text x="135.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">PA bit 47 = 0</text>
+<rect x="240.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="325.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="325.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 2</text>
+<rect x="240" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="250" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm1</text>
+<text x="325.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">PA bit 47 = 0</text>
+<rect x="500.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="585.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 0</text>
+<rect x="500" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="510" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2</text>
+<text x="585.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">PA bit 47 = 1</text>
+<rect x="690.0" y="84" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="775.0" y="104" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="775.0" y="121" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 1</text>
+<rect x="690" y="156" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="700" y="175" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm3</text>
+<text x="775.0" y="242" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal">PA bit 47 = 1</text>
+<path d="M135.0,154 L135.0,136" fill="none" stroke="#4c6fa8" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-4c6fa8)"/>
+<path d="M325.0,154 L325.0,136" fill="none" stroke="#4c6fa8" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-4c6fa8)"/>
+<path d="M585.0,154 L585.0,136" fill="none" stroke="#4c6fa8" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-4c6fa8)"/>
+<path d="M775.0,154 L775.0,136" fill="none" stroke="#4c6fa8" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-4c6fa8)"/>
+<text x="470" y="300" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="middle" font-weight="normal">Core numbers are a permutation of bank numbers: vnc 0 sits on hbm2, not hbm0.</text>
+<text x="470" y="322" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="middle" font-weight="normal">Read the bank and die from the tensor's physical address, never from the core index.</text>
+</svg>

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="580" viewBox="0 0 940 580">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="30" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1f2933" text-anchor="middle" font-weight="bold">bank_matrix: nrt_tensor_copy between every pair of banks</text>
+<text x="470" y="54" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="middle" font-weight="normal">64 MiB per copy, GB/s, every pair verified byte-exact</text>
+<text x="346.0" y="108" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">hbm0</text>
+<text x="286" y="171.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="end" font-weight="bold">hbm0</text>
+<text x="438.0" y="108" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">hbm1</text>
+<text x="286" y="263.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="end" font-weight="bold">hbm1</text>
+<text x="530.0" y="108" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">hbm2</text>
+<text x="286" y="355.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="end" font-weight="bold">hbm2</text>
+<text x="622.0" y="108" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">hbm3</text>
+<text x="286" y="447.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="end" font-weight="bold">hbm3</text>
+<text x="484" y="86" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" font-weight="normal">destination</text>
+<text x="230" y="304" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#616e7c" text-anchor="middle" transform="rotate(-90 230 304)">source</text>
+<rect x="303" y="123" width="86" height="86" rx="6" fill="#d3f9d8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="346.0" y="168.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.8</text>
+<text x="346.0" y="186.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same bank</text>
+<rect x="395" y="123" width="86" height="86" rx="6" fill="#b2f2bb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="438.0" y="168.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.6</text>
+<text x="438.0" y="186.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same die</text>
+<rect x="487" y="123" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="530.0" y="168.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.6</text>
+<text x="530.0" y="186.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="579" y="123" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="622.0" y="168.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.6</text>
+<text x="622.0" y="186.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="303" y="215" width="86" height="86" rx="6" fill="#b2f2bb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="346.0" y="260.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.7</text>
+<text x="346.0" y="278.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same die</text>
+<rect x="395" y="215" width="86" height="86" rx="6" fill="#d3f9d8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="438.0" y="260.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="438.0" y="278.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same bank</text>
+<rect x="487" y="215" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="530.0" y="260.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.6</text>
+<text x="530.0" y="278.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="579" y="215" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="622.0" y="260.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="622.0" y="278.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="303" y="307" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="346.0" y="352.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="346.0" y="370.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="395" y="307" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="438.0" y="352.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="438.0" y="370.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="487" y="307" width="86" height="86" rx="6" fill="#d3f9d8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="530.0" y="352.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.8</text>
+<text x="530.0" y="370.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same bank</text>
+<rect x="579" y="307" width="86" height="86" rx="6" fill="#b2f2bb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="622.0" y="352.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="622.0" y="370.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same die</text>
+<rect x="303" y="399" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="346.0" y="444.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="346.0" y="462.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="395" y="399" width="86" height="86" rx="6" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="438.0" y="444.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.6</text>
+<text x="438.0" y="462.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">cross-die</text>
+<rect x="487" y="399" width="86" height="86" rx="6" fill="#b2f2bb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="530.0" y="444.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.7</text>
+<text x="530.0" y="462.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same die</text>
+<rect x="579" y="399" width="86" height="86" rx="6" fill="#d3f9d8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="622.0" y="444.0" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1f2933" text-anchor="middle" font-weight="bold">26.5</text>
+<text x="622.0" y="462.0" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">same bank</text>
+<rect x="720" y="150" width="22" height="22" rx="4" fill="#d3f9d8" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="752" y="166" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">same bank</text>
+<rect x="720" y="180" width="22" height="22" rx="4" fill="#b2f2bb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="752" y="196" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">other bank, same die</text>
+<rect x="720" y="210" width="22" height="22" rx="4" fill="#8ce99a" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="752" y="226" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">other die</text>
+<text x="470" y="524" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#2f9e44" text-anchor="middle" font-weight="bold">16/16 pairs work. Crossing banks or dies costs nothing measurable on a copy.</text>
+<text x="470" y="546" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="middle" font-weight="normal">SDK 2.33 and earlier: only the 4 diagonal cells work.</text>
+</svg>

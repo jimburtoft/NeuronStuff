@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1880" height="560" viewBox="0 0 1880 560">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="32" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#1f2933" text-anchor="middle" font-weight="bold">SDK 2.33 and earlier (runtime 2.35)</text>
+<rect x="30" y="56" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="44" y="78" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 0</text>
+<rect x="480" y="56" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="494" y="78" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 1</text>
+<rect x="50.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="135.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="135.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 3</text>
+<rect x="50" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="60" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm0</text>
+<rect x="240.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="325.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="325.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 2</text>
+<rect x="240" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="250" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm1</text>
+<rect x="500.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="585.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 0</text>
+<rect x="500" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="510" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2</text>
+<rect x="690.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="775.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="775.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 1</text>
+<rect x="690" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="700" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm3</text>
+<rect x="510.0" y="192" width="150.0" height="34" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="214.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<path d="M615.0,258 C615.0,336 775.0,336 775.0,264" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="803.0" cy="280" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M796.95,273.95 L809.05,286.05 M809.05,273.95 L796.95,286.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<path d="M575.0,258 C575.0,381 325.0,381 325.0,264" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="353.0" cy="280" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M346.95,273.95 L359.05,286.05 M359.05,273.95 L346.95,286.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<path d="M545.0,258 C545.0,426 135.0,426 135.0,264" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="163.0" cy="280" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M156.95,273.95 L169.05,286.05 M169.05,273.95 L156.95,286.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<path d="M585.0,160 L585.0,142" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<path d="M585.0,160 C585.0,158 775.0,164 775.0,142" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="735.0" cy="154" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M728.95,147.95 L741.05,160.05 M741.05,147.95 L728.95,160.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<path d="M585.0,160 C585.0,158 325.0,164 325.0,142" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="370.0" cy="158" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M363.95,151.95 L376.05,164.05 M376.05,151.95 L363.95,164.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<text x="470" y="451" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#d6336c" text-anchor="middle" font-weight="bold">nrt_tensor_copy: same bank only ("must be allocated on same HBM")</text>
+<text x="470" y="475" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#d6336c" text-anchor="middle" font-weight="bold">execute with weights in another bank: refused</text>
+<text x="470" y="499" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#d6336c" text-anchor="middle" font-weight="bold">weights on the other die: DMA abort during execute</text>
+<text x="1410" y="32" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#1f2933" text-anchor="middle" font-weight="bold">SDK 2.34 (runtime 2.36)</text>
+<rect x="970" y="56" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="984" y="78" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 0</text>
+<rect x="1420" y="56" width="400" height="220" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="1434" y="78" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 1</text>
+<rect x="990.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="1075.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="1075.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 3</text>
+<rect x="990" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="1000" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm0</text>
+<rect x="1180.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="1265.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="1265.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 2</text>
+<rect x="1180" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="1190" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm1</text>
+<rect x="1440.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="1525.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="1525.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 0</text>
+<rect x="1440" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="1450" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2</text>
+<rect x="1630.0" y="90" width="170.0" height="46" rx="6" fill="#e3ecfa" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="1715.0" y="110" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="1715.0" y="127" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 1</text>
+<rect x="1630" y="162" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="1640" y="181" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm3</text>
+<rect x="1450.0" y="192" width="150.0" height="34" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="1525.0" y="214.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<path d="M1555.0,258 C1555.0,336 1715.0,336 1715.0,264" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<circle cx="1743.0" cy="280" r="14" fill="white" stroke="#2f9e44" stroke-width="2"/>
+<path d="M1736.95,280 L1741.9,285.5 L1749.6,274.5" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1515.0,258 C1515.0,381 1265.0,381 1265.0,264" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<circle cx="1293.0" cy="280" r="14" fill="white" stroke="#2f9e44" stroke-width="2"/>
+<path d="M1286.95,280 L1291.9,285.5 L1299.6,274.5" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1485.0,258 C1485.0,426 1075.0,426 1075.0,264" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<circle cx="1103.0" cy="280" r="14" fill="white" stroke="#2f9e44" stroke-width="2"/>
+<path d="M1096.95,280 L1101.9,285.5 L1109.6,274.5" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1525.0,160 L1525.0,142" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<path d="M1525.0,160 C1525.0,158 1715.0,164 1715.0,142" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<circle cx="1675.0" cy="154" r="14" fill="white" stroke="#2f9e44" stroke-width="2"/>
+<path d="M1668.95,154 L1673.9,159.5 L1681.6,148.5" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1525.0,160 C1525.0,158 1265.0,164 1265.0,142" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="1310.0" cy="158" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M1303.95,151.95 L1316.05,164.05 M1316.05,151.95 L1303.95,164.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<text x="1410" y="451" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#2f9e44" text-anchor="middle" font-weight="bold">nrt_tensor_copy: any bank -&gt; any bank (16/16 pairs, ~26.6 GB/s)</text>
+<text x="1410" y="475" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#2f9e44" text-anchor="middle" font-weight="bold">execute with weights in the die-mate bank: works</text>
+<text x="1410" y="499" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#d6336c" text-anchor="middle" font-weight="bold">weights on the other die: refused at execute, before any DMA</text>
+<line x1="940" y1="20" x2="940" y2="540" stroke="#9aa5b1" stroke-width="1.5" stroke-dasharray="4 6"/>
+</svg>

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="395" viewBox="0 0 940 395">
+<defs><marker id="ah-0ca678" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0ca678"/></marker><marker id="ah-1098ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1098ad"/></marker><marker id="ah-1f2933" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker><marker id="ah-2f9e44" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f9e44"/></marker><marker id="ah-4263eb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4263eb"/></marker><marker id="ah-4c6fa8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4c6fa8"/></marker><marker id="ah-5c940d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5c940d"/></marker><marker id="ah-7048e8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7048e8"/></marker><marker id="ah-868e96" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#868e96"/></marker><marker id="ah-c2255c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2255c"/></marker><marker id="ah-d6336c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker><marker id="ah-e8590c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e8590c"/></marker><marker id="ah-f08c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f08c00"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="470" y="30" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1f2933" text-anchor="middle" font-weight="bold">peer_read: run on vnc 0 with the weights left in another bank (no copy)</text>
+<rect x="30" y="52" width="400" height="242" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="44" y="74" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 0</text>
+<rect x="480" y="52" width="400" height="242" rx="12" fill="#f5f7fa" stroke="#9aa5b1" stroke-width="1.5" opacity="1"/>
+<text x="494" y="74" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#616e7c" text-anchor="start" font-weight="bold">die 1</text>
+<rect x="50" y="180" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="60" y="199" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm0</text>
+<rect x="240" y="180" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="250" y="199" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm1</text>
+<rect x="500.0" y="108" width="170.0" height="46" rx="6" fill="#c5d8f7" stroke="#4c6fa8" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="128" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#616e7c" text-anchor="middle" font-weight="normal">core</text>
+<text x="585.0" y="145" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="bold">vnc 0</text>
+<rect x="500" y="180" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="510" y="199" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm2</text>
+<rect x="690" y="180" width="170" height="96" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1.5" opacity="1"/>
+<text x="700" y="199" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#1f2933" text-anchor="start" font-weight="bold">HBM hbm3</text>
+<rect x="510.0" y="210" width="150.0" height="34" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="585.0" y="232.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<rect x="700.0" y="210" width="150.0" height="34" rx="3" fill="#4263eb" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="775.0" y="232.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<rect x="250.0" y="210" width="150.0" height="34" rx="3" fill="#adb5bd" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="325.0" y="232.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<rect x="60.0" y="210" width="150.0" height="34" rx="3" fill="#adb5bd" stroke="none" stroke-width="1.5" opacity="1"/>
+<text x="135.0" y="232.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="white" text-anchor="middle" font-weight="bold">weights</text>
+<path d="M585.0,178 L585.0,160" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<text x="595.0" y="172" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#2f9e44" text-anchor="start" font-weight="bold">local: 1.00x</text>
+<path d="M775.0,178 L775.0,137.0 Q775.0,131.0 769.0,131.0 L678,131.0" fill="none" stroke="#2f9e44" stroke-width="3" stroke-linecap="round" opacity="1" marker-end="url(#ah-2f9e44)"/>
+<text x="775.0" y="102" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#2f9e44" text-anchor="middle" font-weight="bold">same die: works, 1.43x</text>
+<path d="M325.0,178 L325.0,137.0 Q325.0,131.0 331.0,131.0 L492,131.0" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="432.5" cy="131.0" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M426.45,124.95 L438.55,137.05 M438.55,124.95 L426.45,137.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<path d="M135.0,178 L135.0,100 Q135.0,94 141.0,94 L555.0,94 Q561.0,94 561.0,100 L561.0,102" fill="none" stroke="#d6336c" stroke-width="3" stroke-linecap="round" opacity="1" stroke-dasharray="6 5" marker-end="url(#ah-d6336c)"/>
+<circle cx="270.0" cy="94" r="14" fill="white" stroke="#d6336c" stroke-width="2"/>
+<path d="M263.95,87.95 L276.05,100.05 M276.05,87.95 L263.95,100.05" stroke="#d6336c" stroke-width="3" stroke-linecap="round"/>
+<text x="325.0" y="117.0" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#d6336c" text-anchor="middle" font-weight="bold">other die: refused</text>
+<text x="470" y="328" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="normal">A core's DMA engines reach both banks on its own die. A bank on the other die is refused at</text>
+<text x="470" y="350" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933" text-anchor="middle" font-weight="normal">execute (NRT_INVALID) before any DMA starts: copy across dies first (see replicate).</text>
+<text x="470" y="374" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#616e7c" text-anchor="middle" font-weight="normal" font-style="italic">Only vnc 0 runs in this example. 1.43x is for this 64 MiB synthetic model; measure yours.</text>
+</svg>
