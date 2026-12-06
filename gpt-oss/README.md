@@ -29,6 +29,18 @@ Compared with the DLAMI's stock plugin (BF16), same instance:
 - **No `--hf-overrides` and no `NEURON_SKIP_EFA_AFFINITY`** needed. The published checkpoint starts as is.
 - **GSM8K accuracy**: 0.896 with FP8 (stock BF16 plugin: 0.876).
 
+### Why a branch, and for how long
+
+The two branches carry fixes that are not in the SDK 2.34 release yet. Keep using them until the fixes ship in a
+Neuron SDK release. This guide will say when you can switch back to the stock DLAMI plugin.
+
+| Change | Where it is going |
+|---|---|
+| Load the published checkpoint without `--hf-overrides` | Upstream vllm-neuron [PR #293](https://github.com/vllm-project/vllm-neuron/pull/293) |
+| EAGLE3 compiles for GPT-OSS on Trainium2 (`NCC_INKI016` fix) | Upstream vllm-neuron [PR #294](https://github.com/vllm-project/vllm-neuron/pull/294) |
+| FP8 expert weights, FP8 prefill, packed prefill, the FP8 KV cache and EAGLE3 + packed prefill | Submitted to the Neuron team's vllm-neuron for a future release |
+| NKI Library kernel changes, including the fix for wrong FP8 output at 33-64 concurrent requests | Submitted to the Neuron team's NKI Library for a future release |
+
 ---
 
 ## 1. Launch the instance
@@ -180,7 +192,7 @@ What the settings do:
 | `decode_context_length_buckets` | Compiles decode at several context lengths, so short requests do not pay for `max_model_len` on every step. |
 | `"all_greedy": true` | Skips the general sampler. Remove it if you need temperature or top-p sampling. |
 | `--no-enable-prefix-caching` | Our main numbers are without prefix caching. It works, also together with packed prefill (below). |
-| `--max-num-seqs 64` | Throughput peaks at about 64 concurrent requests. |
+| `--max-num-seqs 64` | Throughput peaks at about 64 concurrent requests with the BF16 KV cache. With the FP8 KV cache (below) use 128. |
 
 Query it:
 
@@ -222,6 +234,8 @@ Random prompts, 128 output tokens, output tokens/s (time to first token, p50):
   prompt with a prefix-cache hit runs on its own. With `--enable-prefix-caching` and packing on, the same
   random-prompt runs gave 828 / 2,148 tokens/s at 64-token prompts and 705 / 1,430 at 512-token prompts (16 / 64
   concurrent requests), GSM8K 0.892.
+- It also helps up to 2,048-token prompts at 64 concurrent requests: +16 % at 1,024 tokens (1,082 vs 932) and +4 % at
+  2,048 (697 vs 670). It changes nothing at 4,000 tokens or with one request at a time.
 - It turns itself off (with a log line) with LoRA or structured outputs.
 
 ---
@@ -258,15 +272,17 @@ vllm serve ~/models/gpt-oss-20b \
 
 - About 69 % of the drafted tokens were accepted. GSM8K-CoT (250 questions) scored 0.896 with EAGLE3.
 - Use `"num_speculative_tokens": 1`. With 2 it was slower at every concurrency (measured on SDK 2.33).
-- We have not measured it above 16 concurrent requests or with `max_model_len` above 4096.
+- Above 16 concurrent requests the gain shrinks. With `--max-num-seqs 64` and `"num_seqs_buckets": [1, 4, 16, 32, 64]`
+  (no packing), EAGLE3 gave 932 / 1,358 / 1,525 tokens/s at 16 / 32 / 64 requests against 714 / 1,159 / 1,588 without it
+  (+31 % / +17 % / -4 %). Use EAGLE3 up to about 32 concurrent requests. Not measured with `max_model_len` above 4096.
 - **The stock 2.34 plugin does not compile EAGLE3 for GPT-OSS** on Trainium2: the verify graph fails with
   `NCC_INKI016 Cannot resize cache blocks for block KV`. The branch sizes the sliding-window block table for the
   speculative-decoding row buckets.
 - EAGLE3 + packed prefill: the branch waits for each packed prefill step to finish before the next step is
   dispatched. Without that wait, the engine could hang (`RPC call to sample_tokens timed out`) on the first
-  packed step after start. With the branch: 0 hangs in 7 starts on SDK 2.34 (0 in 34 on SDK 2.33).
-  On restarts with a warm compile cache, the 16-request run gave 749-882 tokens/s, against 1,045 on the first
-  run. The cause of that spread has not been investigated.
+  packed step after start. With the branch: 0 hangs in 11 starts on SDK 2.34 (0 in 34 on SDK 2.33). Throughput is the
+  same after a restart: 1,039-1,054 tokens/s at 16 requests on a cold start and on three warm restarts. The first
+  benchmark run after any start is about 7 % lower, so warm up before you measure.
 
 **`HarmonyError` / HTTP 500 in fixed-length chat benchmarks.** If a benchmark forces the output length on
 `/v1/chat/completions` (`ignore_eos: true` past the model's natural end), gpt-oss repeats `<|return|>` and the chat
@@ -290,9 +306,18 @@ Random prompts, 128 output tokens, output tokens/s:
 | 4,000, 16 | 300 | 306 (+2 %) |
 | 4,000, 64 | 384 | 394 (+3 %) |
 
-- It helps most when the BF16 cache cannot hold all running requests: long prompts, long outputs, many
-  requests. On SDK 2.33, 6,000-token prompts with 1,024 output tokens ran 15 % faster at 64 concurrent requests
-  and 43 % faster at 128 (`--max-num-seqs 128`).
+- It helps most when the BF16 cache cannot hold all running requests: long prompts, long outputs, many requests.
+  With `--max-num-seqs 128`, 6,000-token prompts and 1,024 output tokens:
+
+  | Concurrent requests | BF16 KV cache | FP8 KV cache |
+  |---|---:|---:|
+  | 32 | 789 | 882 (+12 %) |
+  | 64 | 966 | 1,122 (+16 %) |
+  | 128 | 789 | **1,196 (+51 %)** |
+
+- **With the FP8 KV cache, 128 concurrent requests beats 64.** At 128-token prompts it gave 1,426 tokens/s at 128
+  requests against 1,323 at 64. With the BF16 cache, 128 is slower than 64 (1,172 vs 1,296). So use
+  `--max-num-seqs 128` together with the FP8 KV cache, and 64 without it. GSM8K-CoT at 128 concurrent requests: 0.884.
 - GSM8K-CoT (250 questions) scored 0.864. Greedy output starts to differ from the BF16 cache after a few dozen
   tokens, as expected for an 8-bit cache.
 - It works with EAGLE3 and packed prefill together: 219 / 420 / 1,022 tokens/s at 1 / 4 / 16 concurrent requests
@@ -375,15 +400,25 @@ and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
 
 ## Trainium3
 
-On Trainium3 GPT-OSS runs the published MXFP4 checkpoint natively. A Trainium3 branch for SDK 2.34 is not
-published yet. For SDK 2.33, see
-[`jimburtoft/vllm-neuron@gptoss-trn3-mx-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/gptoss-trn3-mx-0.29)
-and the [2.33 version of this guide](https://github.com/jimburtoft/NeuronStuff/blob/3607426/gpt-oss/README.md#trainium3).
+On Trainium3, GPT-OSS runs the published MXFP4 checkpoint natively at `tensor_parallel_size=8`. **On SDK 2.34 the
+stock plugin is as fast as our Trainium3 branch.** On one Trn3 instance (2 devices, TP=8, LNC=2), both gave a time
+to first token of 22 / 33-34 / 74 / 145-147 ms at 128 / 512 / 2,048 / 4,096 tokens and a decode step of
+3.0 / 11.7 / 12.0 ms at batch 1 / 8 / 32. Greedy output was identical. So on Trainium3:
+
+- use the stock plugin with `--hf-overrides '{"quantization_config": {}}'` (until
+  [PR #293](https://github.com/vllm-project/vllm-neuron/pull/293) ships), or
+- install [`jimburtoft/vllm-neuron@gptoss-trn3-mx-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/gptoss-trn3-mx-0.32)
+  (step 2, without the NKI Library branch) to skip the override. See its
+  [Trn3 recipe](https://github.com/jimburtoft/vllm-neuron/blob/gptoss-trn3-mx-0.32/docs/model-recipes/gpt-oss.md#trn3-performance-options).
+
+Set `NEURON_LOGICAL_NC_CONFIG=2`. Don't use `quantization="fp8"` on Trainium3: MXFP4 is faster, and FP8 at TP=8 keeps a
+BF16 prefill copy. Leave `VLLM_NEURON_BACKEND` and `--optimization-level` unset.
 
 ## References
 
 - GPT-OSS: <https://huggingface.co/openai/gpt-oss-20b>
 - vllm-neuron branch: <https://github.com/jimburtoft/vllm-neuron/tree/gptoss-trn2-perf-0.32>
 - NKI Library branch: <https://github.com/jimburtoft/nki-library/tree/gptoss-trn2-perf-2.34>
+- Trainium3 branch: <https://github.com/jimburtoft/vllm-neuron/tree/gptoss-trn3-mx-0.32>
 - Upstream vllm-neuron: <https://github.com/vllm-project/vllm-neuron>
 - Neuron SDK 2.34 release notes: <https://awsdocs-neuron.readthedocs-hosted.com/en/latest/release-notes/2.34.0.html>
