@@ -11,22 +11,28 @@ installs two public branches that extend it:
 
 | Branch | What it is |
 |---|---|
-| [`jimburtoft/vllm-neuron@phi3-trn2-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-0.32) | vllm-neuron 0.32.0.1.3.0 (the DLAMI's version). Its `contrib/models/phi3` gains: **Phi-4** (10 KV heads at TP 4); a Llama 3-backed implementation that also runs the **packed FP8 KV cache**; **shared KV heads** for Phi-4 (40 % smaller KV cache); an opt-in **LongRoPE scaling** that recovers short-prompt accuracy at long `max_model_len`; and a fix for Phi-4-mini **retrieval past 4k tokens** |
-| [`jimburtoft/nki-library@phi3-trn2-2.34`](https://github.com/jimburtoft/nki-library/tree/phi3-trn2-2.34) | NKI Library 2.34 plus one change: the prefill QKV kernel's SBUF budget for the packed FP8 KV write. Needed only for **Phi-4 with a packed FP8 KV cache**. See [`PHI3_TRN2_PATCHES.md`](https://github.com/jimburtoft/nki-library/blob/phi3-trn2-2.34/PHI3_TRN2_PATCHES.md) |
+| [`jimburtoft/vllm-neuron@phi3-trn2-perf-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-perf-0.32) | vllm-neuron 0.32.0.1.3.0 (the DLAMI's version). Its `contrib/models/phi3` gains **Phi-4** (10 KV heads at TP 4), a Llama 3-backed implementation with the **packed FP8 KV cache**, **shared KV heads** for Phi-4, opt-in **LongRoPE scaling**, and a fix for Phi-4-mini **retrieval past 4k tokens**. The plugin gains **packed prefill**, **real-peak KV admission**, **fused decode norms**, **FP8 MLP weights** quantized at load, and **decode context buckets from 256** |
+| [`jimburtoft/nki-library@phi3-trn2-2.34`](https://github.com/jimburtoft/nki-library/tree/phi3-trn2-2.34) | NKI Library 2.34 plus one change: the prefill QKV kernel's SBUF budget for the packed FP8 KV write. Needed for **Phi-4 with a packed FP8 KV cache**. See [`PHI3_TRN2_PATCHES.md`](https://github.com/jimburtoft/nki-library/blob/phi3-trn2-2.34/PHI3_TRN2_PATCHES.md) |
+
+[`phi3-trn2-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-0.32) is the same contrib without the
+plugin changes (the "contrib only" rows below).
 
 The contrib README on the branch has every option and the full validation report:
-**[contrib/models/phi3/README.md](https://github.com/jimburtoft/vllm-neuron/blob/phi3-trn2-0.32/contrib/models/phi3/README.md)**.
+**[contrib/models/phi3/README.md](https://github.com/jimburtoft/vllm-neuron/blob/phi3-trn2-perf-0.32/contrib/models/phi3/README.md)**.
 
 Measured on one Trainium2 device (TP 4, LNC 2) on the public DLAMI:
 
 | Model | Setup | GSM8K-400 | Peak output tok/s, 128 in / 128 out | 1,024 in / 1,024 out | Per-token latency, 1 request |
 |---|---|---|---|---|---|
-| Phi-4-mini | BF16, 4k context | 94.25 % | 2,783 | 3,131 | 6.2 ms |
-| Phi-4 | BF16 | 96.5 % | 801 | 842 | 15.5 ms |
-| Phi-4 | packed FP8 KV + shared KV heads | **97.0 %** | **1,389** | **1,868** | 14.4 ms |
-| Phi-4-mini | 16k context, packed FP8 KV, LongRoPE scaling | **93.0 %** | | | |
+| Phi-4 | **all options** (step 4), 10k context | 96.5 % | **2,148** | **2,501** | **11.0 ms** |
+| Phi-4 | contrib only: packed FP8 KV + shared KV heads, 4k | 97.0 % | 1,389 | 1,868 | 14.4 ms |
+| Phi-4 | contrib only: BF16, 4k | 96.5 % | 801 | 842 | 15.5 ms |
+| Phi-4-mini | **all options** except FP8 MLP (step 4), 4k | 93.0 % | **4,321** | **4,776** | **5.5 ms** |
+| Phi-4-mini | contrib only: native, BF16, 4k | 94.25 % | 2,783 | 3,131 | 6.2 ms |
+| Phi-4-mini | 16k context, packed FP8 KV, LongRoPE scaling | 93.0 % | | | |
 
-Needle retrieval (a 6-digit code in filler text) passes at 1k, 8k and 15.5k tokens in every 16k run.
+Needle retrieval (a 6-digit code in filler text) passes at 1k, 8k and 15.5k tokens in every 16k run. Phi-4 at 10k
+context: 521 tok/s at 8,192 in / 1,024 out.
 
 ---
 
@@ -79,11 +85,11 @@ sudo swapon /swapfile
 ```bash
 source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
 
-git clone --branch phi3-trn2-0.32 https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron
+git clone --branch phi3-trn2-perf-0.32 https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron
 pip install --no-deps --force-reinstall ~/vllm-neuron
 pip install --no-deps -e ~/vllm-neuron/contrib/models/phi3
 
-# Only for Phi-4 with a packed FP8 KV cache:
+# For Phi-4 with a packed FP8 KV cache:
 pip install --no-deps --force-reinstall "git+https://github.com/jimburtoft/nki-library.git@phi3-trn2-2.34"
 rm -rf ~/.cache/neuron_libtorch     # the compile cache does not notice kernel changes
 ```
@@ -133,7 +139,41 @@ export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 # use half of the free device 
 cores of 12 GB each), and TP 4 at LNC 1 uses half the device: Phi-4 then fails warmup with
 `Allocation Failure`.
 
-### Phi-4-mini, 4k context
+### Phi-4, all options (fastest Phi-4 setup, 10k context)
+
+Needs the NKI Library branch.
+
+```bash
+PHI3_SHARED_KV=1 VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 VLLM_NEURON_FP8_ROW_MLP=1 \
+VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512 \
+vllm serve ~/models/phi-4 --served-model-name phi --tensor-parallel-size 4 \
+    --max-model-len 10240 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
+    --kv-cache-dtype fp8_e4m3 \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
+        "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [256, 512, 1024, 2048, 4096],
+        "decode_context_min_batch": {"256": 4}, "fp8_packed_kv": true,
+        "on_device_sampling_config": {"max_top_k": 32}}}'
+```
+
+First start compiles 35 decode graphs: about 100 minutes.
+
+### Phi-4-mini, all options (4k context)
+
+```bash
+VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 \
+VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512 \
+vllm serve ~/models/Phi-4-mini-instruct --served-model-name phi --tensor-parallel-size 4 \
+    --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
+    --kv-cache-dtype fp8_e4m3 \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
+        "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [256, 512, 1024, 2048],
+        "decode_context_min_batch": {"256": 4}, "fp8_packed_kv": true,
+        "on_device_sampling_config": {"max_top_k": 32}}}'
+```
+
+Adding `VLLM_NEURON_FP8_ROW_MLP=1` gives 4,511 / 5,094 tok/s at 91.75 % GSM8K.
+
+### Phi-4-mini, 4k context, native implementation (BF16 KV)
 
 ```bash
 vllm serve ~/models/Phi-4-mini-instruct --served-model-name phi --tensor-parallel-size 4 \
@@ -186,6 +226,18 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/
 ---
 
 ## Results
+
+### All options (`phi3-trn2-perf-0.32`)
+
+| Model | Context | GSM8K-400 | 128/128 | 1k/1k | 4k/512 | 8k/1k | TPOT, 1 request |
+|---|---|---|---|---|---|---|---|
+| Phi-4 | 10k | 96.5 % | 2,148 | 2,501 | 618 | 521 | 11.0 ms |
+| Phi-4-mini, FP8 MLP off | 4k | 93.0 % | 4,321 | 4,776 | | | 5.5 ms |
+| Phi-4-mini, FP8 MLP on | 4k | 91.75 % | 4,511 | 5,094 | | | 5.2 ms |
+
+At 128/128 both models were still rising at `--max-num-seqs 128` (the largest compiled batch).
+
+### Contrib only
 
 All on one trn2.3xlarge (TP 4, LNC 2), public SDK 2.34 DLAMI, its vLLM environment plus the two branches.
 - **GSM8K:** first 400 test questions, chat template, greedy, 768 max new tokens, 64 concurrent requests.
@@ -243,7 +295,7 @@ The contrib's 24 CPU unit tests pass on the DLAMI (`VLLM_NEURON_CPU_MODE=1 pytes
 ## References
 
 - Phi-4: <https://huggingface.co/microsoft/phi-4>; Phi-4-mini: <https://huggingface.co/microsoft/Phi-4-mini-instruct>
-- vllm-neuron branch: <https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-0.32>
+- vllm-neuron branch: <https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-perf-0.32> (contrib only: `phi3-trn2-0.32`)
 - NKI Library branch: <https://github.com/jimburtoft/nki-library/tree/phi3-trn2-2.34>
 - Upstream vllm-neuron: <https://github.com/vllm-project/vllm-neuron>
 - vLLM LongRoPE scaling PR: <https://github.com/vllm-project/vllm/pull/72029>
