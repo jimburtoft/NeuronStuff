@@ -1,31 +1,37 @@
-# Muse-Glimmer-30B on Trainium2 with vLLM-Neuron (Neuron SDK 2.33)
+# Muse-Glimmer-30B on Trainium2 with vLLM-Neuron
 
-Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-Glimmer-30B), a dense 30B vision-language model (text, image and video in; text out), on one `trn2.3xlarge` with vLLM. Two branches are installed into the public Neuron SDK 2.33 DLAMI's vLLM environment:
+Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-Glimmer-30B), a dense 30B vision-language model (text, image and video in; text out), on one `trn2.3xlarge` with vLLM. There are two install paths:
 
-- **vllm-neuron:** [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29). This is vllm-neuron `0.29.0.1.2.0` plus the MuseGlimmer model and the plugin fixes it needs. Model README: [`vllm_neuron/model/muse_glimmer/README.md`](https://github.com/jimburtoft/vllm-neuron/blob/contrib/muse-glimmer-0.29/vllm_neuron/model/muse_glimmer/README.md).
-- **NKI Library (optional):** [`jimburtoft/nki-library@contrib/muse-glimmer-2.33`](https://github.com/jimburtoft/nki-library/tree/contrib/muse-glimmer-2.33). This is the SDK 2.33 nkilib plus the kernel fixes found during the port. **The model runs on the stock SDK 2.33 nkilib.** The plugin branch carries its own copy of the gated decode kernel and works around the rest. Install this branch only if you want the upstream form of the kernel fixes, for example the un-chunked FP8 prefill path.
-
-Without the plugin branch, stock vllm-neuron 0.29.0.1.2.0 does not know this model. vLLM 0.29 picks its own built-in implementation of the model and `vllm serve` fails.
-
-Measured on trn2.3xlarge (one Trainium2 device, TP=4) with the recommended config below:
-
-| Workload (in / out tokens) | Peak output tok/s (concurrency) | Single request: TTFT / time per output token |
+| | **A. Fastest: Neuron SDK 2.33** | **B. Current SDK: Neuron SDK 2.34** |
 |---|---|---|
-| 128 / 512 | 1,839 (256) | 78 ms / 21.0 ms |
-| 1024 / 256 | 1,112 (256) | 136 ms / 21.0 ms |
-| 2048 / 512 | 1,154 (512) | 249 ms / 21.0 ms |
-| 896x672 image + 256 / 128 | 346 (256) | 348 ms / 21.0 ms |
+| DLAMI | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.x* | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0* |
+| vLLM / vllm-neuron | 0.29.0 / 0.29.0.1.2.0 | 0.32.0 / 0.32.0.1.3.0 |
+| Model code | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): the model plus plugin (runner and scheduler) changes | [`jimburtoft/vllm-neuron@muse-glimmer-optimized-032`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-optimized-032): the model only, as a pip package from `contrib/models/muse_glimmer`; the plugin is unchanged |
+| 128 / 128 peak output | **1,919 tok/s** | 667 tok/s |
+| Single request, time per output token | **18.9 ms** | 20-21 ms |
+| Long context (32k, FP8 KV) | yes | not yet |
 
-With DFlash speculative decoding (optional, section 6), a single request runs at **133 output tok/s** on natural text, 2.8x faster than without it.
+Path A is faster at high concurrency because its plugin branch adds scheduler features that vllm-neuron 0.32 does not ship yet:
+- sliding-window KV admission and early free;
+- a sliding-window ring buffer;
+- packing several short prompts into one prefill step;
+- chunked prefill over an FP8 KV cache.
+
+The model code in path B already supports them and will use them once a vllm-neuron release provides them. Use path A for maximum throughput today, and path B if you must stay on the current SDK.
+
+Both paths use FP8 MLP weights, an FP8 KV cache, NKI decode kernels and the same accuracy profile (see [Accuracy](#accuracy)).
+
+Steps 1, 2 and 4 are the same for both paths.
 
 ## 1. Launch an instance
 
-- **Instance:** `trn2.3xlarge` (1 Trainium2 device, 4 logical NeuronCores at the default LNC=2).
-- **AMI:** *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0* (multi-framework). To get the latest ID:
+- **Instance:** `trn2.3xlarge` (1 Trainium2 device, 4 logical NeuronCores at LNC=2).
+- **AMI:** the DLAMI for your path (table above). To find its ID:
   ```bash
-  aws ssm get-parameter --region <region> \
-    --name /aws/service/neuron/dlami/multi-framework/ubuntu-24.04/latest/image_id \
-    --query Parameter.Value --output text
+  aws ec2 describe-images --region <region> --owners amazon \
+    --filters "Name=name,Values=Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33*" \
+    --query 'sort_by(Images,&CreationDate)[-1].[ImageId,Name]' --output text
+  # path B: use "...SDK 2.34*"
   ```
 - **Disk:** 300 GB or more. The BF16 checkpoint is 56 GB.
 
@@ -41,7 +47,9 @@ sudo swapon /swapfile
 free -g                            # about 63 GB swap
 ```
 
-## 3. Install the branches into the DLAMI's vLLM environment
+## 3. Install (pick one path)
+
+### Path A: SDK 2.33
 
 ```bash
 source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0/bin/activate   # vllm 0.29.0, vllm-neuron 0.29.0.1.2.0
@@ -52,19 +60,23 @@ rm -rf ~/.cache/neuron_libtorch     # the compile cache does not notice code cha
 python -c "import vllm_neuron.model.muse_glimmer as m, os; print(os.path.dirname(m.__file__))"
 ```
 
-Optional: the NKI Library branch. nkilib ships inside the `nki` wheel as the top-level package `nkilib`, so put the branch's `src/nkilib_src` first on `PYTHONPATH` to shadow it. `pip install` of the repo would install it under a different package name (`nkilib_src`) and would not take effect.
-
-```bash
-git clone -b contrib/muse-glimmer-2.33 https://github.com/jimburtoft/nki-library.git ~/nki-library-muse
-export PYTHONPATH=~/nki-library-muse/src/nkilib_src${PYTHONPATH:+:$PYTHONPATH}
-python -c "import nkilib, os; print(os.path.dirname(nkilib.__file__))"   # must point into ~/nki-library-muse
-```
-
-Set `PYTHONPATH` the same way in every shell that runs `vllm serve`.
-
 - **`--force-reinstall`** is required. The branch has the same version number as the DLAMI's plugin, so a plain `pip install` decides the requirement is satisfied and installs nothing.
 - **`--no-deps`** keeps the DLAMI's pinned torch, vllm and nki.
 - **Always `source .../activate`.** The plugin starts `neuronx-cc` from `PATH`.
+- Optional: [`jimburtoft/nki-library@contrib/muse-glimmer-2.33`](https://github.com/jimburtoft/nki-library/tree/contrib/muse-glimmer-2.33) has the upstream form of the kernel fixes found during the port. The model runs on the stock nkilib without it. To use it, clone it and put its `src/nkilib_src` first on `PYTHONPATH` in every shell that runs `vllm serve`.
+
+### Path B: SDK 2.34
+
+```bash
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate   # vllm 0.32.0, vllm-neuron 0.32.0.1.3.0
+
+git clone -b muse-glimmer-optimized-032 https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-muse
+pip install --no-deps --no-build-isolation -e ~/vllm-neuron-muse/contrib/models/muse_glimmer
+
+python -c "import muse_glimmer_neuron, os; print(os.path.dirname(muse_glimmer_neuron.__file__))"
+```
+
+The package registers the model through a vLLM plugin entry point, so the DLAMI's vllm-neuron stays as installed. The model folder is the same one as in [vllm-project/vllm-neuron#292](https://github.com/vllm-project/vllm-neuron/pull/292).
 
 ## 4. Download the model
 
@@ -73,18 +85,19 @@ The model is gated. Accept the license on its Hugging Face page first.
 ```bash
 hf auth login
 hf download meta-models/Muse-Glimmer-30B --local-dir ~/models/Muse-Glimmer-30B
-# for DFlash (section 6):
+# for DFlash (path A, section 6):
 hf download meta-models/Muse-Glimmer-30B-assistant --local-dir ~/models/Muse-Glimmer-30B-assistant
 curl -sLO https://raw.githubusercontent.com/jimburtoft/NeuronStuff/main/muse-glimmer-vllm-neuron/kv_scales.json
 ```
 
 `kv_scales.json` holds per-layer V scales for the FP8 KV cache. They were calibrated on the HF BF16 model over 28 natural text prompts and 4 images. The K scale needs no calibration: K is stored after the model's weightless QK-norm, so it is bounded by sqrt(head_dim).
 
-## 5. Serve
+## 5A. Serve (path A, SDK 2.33)
 
-**Recommended config: FP8 MLP weights plus FP8 KV cache.**
-- MLP weights are self-quantized from the BF16 checkpoint at load time, per output channel.
-- The three `VLLM_NEURON_SWA_*` settings admit requests by the KV they will actually use. They free out-of-window sliding-window blocks after prefill, and keep a fixed ring per sliding-window layer group. KV memory then no longer limits concurrency: 128 requests use about a fifth of the pool. The ring needs `--max-num-batched-tokens` equal to `--max-model-len`, prefix caching off, and no speculative decoding.
+**Recommended config: FP8 MLP weights, FP8 KV cache, 128 concurrent requests.**
+- MLP weights are quantized from the BF16 checkpoint at load time, per output channel.
+- The three `VLLM_NEURON_SWA_*` settings admit requests by the KV they will actually use, free out-of-window sliding-window blocks after prefill, and keep a fixed ring per sliding-window layer group. KV memory then no longer limits concurrency.
+- `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8` packs up to 8 short prompts into one prefill step.
 
 ```bash
 export NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_SWA_ALIGN_TOKENS=4096
@@ -92,24 +105,119 @@ export MUSE_GLIMMER_FP8=mlp MUSE_GLIMMER_KV_SCALES=$PWD/kv_scales.json
 export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.21
 export VLLM_NEURON_BARRIER_TIMEOUT=14400            # FP8 prefill graphs take long to compile
 export VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_SWA_EARLY_FREE=1 VLLM_NEURON_SWA_RING=1
+export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8
 export MUSE_GLIMMER_VIS_SMALL_BLOCK=1 MUSE_GLIMMER_VIS_MLP=nki MUSE_GLIMMER_VIS_LN=fused
 
 vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-size 4 \
   --max-model-len 8192 --max-num-seqs 128 --max-num-batched-tokens 8192 \
   --kv-cache-dtype fp8 --max-logprobs 0 --no-enable-prefix-caching \
   --limit-mm-per-prompt '{"image": 1, "video": 0}' --mm-processor-kwargs '{"max_image_tokens": 1024}' \
+  --reasoning-parser muse_glimmer \
   --additional-config '{
-    "neuron_config": {"num_batched_tokens_buckets": [512, 1024, 2048, 4096, 8192],
+    "neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096, 8192],
                       "num_seqs_buckets": [1, 2, 4, 8, 16, 32, 48, 64, 96, 128],
                       "decode_context_length_buckets": [4096],
                       "on_device_sampling_config": {"all_greedy": true}},
     "vision_neuron_config": {"vision_attention_block_size": 4096,
                              "num_vision_tokens_buckets": [1024, 2048, 3072, 4096],
-                             "encoder_cache_num_blocks": 64, "tp_size": 4}}' \
+                             "encoder_cache_num_blocks": 129, "tp_size": 4}}' \
   --port 8000
 ```
 
-The first start compiles every graph and takes a while; later starts reuse `~/.cache/neuron_libtorch`. Test it with a local image:
+The first start compiles every graph and takes a while; later starts reuse `~/.cache/neuron_libtorch`.
+
+Measured on trn2.3xlarge with this config (`vllm bench serve`, random dataset, `--ignore-eos`, concurrency raised until throughput stopped growing; no failed requests):
+
+| Workload (in / out tokens) | Peak output tok/s (concurrency) |
+|---|---|
+| 128 / 128 | 1,919 (256) |
+| 128 / 512 | 2,300 (256) |
+| 1024 / 256 | 1,207 (256) |
+| 2048 / 128 | 477 (256) |
+| 2048 / 512 | 1,208 (256) |
+| 896x672 image + 256 / 128 | 366 (256) |
+
+- Time per output token at a decode batch of 1 / 32 / 64 / 128: 18.9-19.1 / 27-29 / 34.8 / 52.5 ms.
+- TTFT at 1k / 4k / 8k prompt tokens: 118 / 419 / 826 ms.
+- GSM8K (200 questions, chat, greedy, at 128 concurrent): 93.0 %.
+
+**Settings that matter:**
+- **KV cap.** The default `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (0.30) leaves no device memory for the compiled graphs, and the server fails to load. At `--max-num-seqs 128`, 0.27 runs out of runtime DMA memory on 6000-token prompts late in a full load test; 0.21 is clean and has the same peak throughput.
+- **Encoder cache.** 129 blocks of 128 tokens hold the encoder output of 128 concurrent small images. Too few gives `Encoder cache full` and the engine stops.
+- **Validate before changing caps or buckets.** Runtime DMA buffers are allocated the first time each graph runs, so a short test can pass while full load fails with `status=4`. After changing the KV cap, `--max-num-seqs` or the bucket lists, run a load test that touches every bucket.
+- **`VLLM_NEURON_SWA_ALIGN_TOKENS=4096`** makes sliding-window decode move larger KV chunks (+12-14 % throughput under load). Keep it below `--max-model-len`.
+- **Videos** can use up to 96 frames at `--max-model-len 8192`. They need `"video": 1` in `--limit-mm-per-prompt` and a vision bucket large enough for the frame count. See the [model README](https://github.com/jimburtoft/vllm-neuron/blob/contrib/muse-glimmer-0.29/vllm_neuron/model/muse_glimmer/README.md).
+- **BF16 instead of FP8** (output closest to the HF reference):
+  - remove `MUSE_GLIMMER_FP8`, `MUSE_GLIMMER_KV_SCALES`, `--kv-cache-dtype fp8` and the three `VLLM_NEURON_SWA_*` settings;
+  - set `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.15` and `--max-num-seqs 16`;
+  - use `"num_seqs_buckets": [1, 2, 4, 8, 16]`;
+  - this gives 27 ms per output token and 184-455 peak output tok/s.
+
+### Long context (path A): 32k prompts
+
+Prefill runs in 8192-token chunks; the model reads the earlier chunks from the FP8 cache. Change these flags in the command above:
+
+```bash
+export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.10
+unset VLLM_NEURON_SWA_RING VLLM_NEURON_MAX_PREFILLS_PER_BATCH   # the ring needs single-shot prefill
+#   --max-model-len 32768 --max-num-batched-tokens 8192 --max-num-seqs 32
+#   "decode_context_length_buckets": [4096, 8192, 16384]
+#   "num_seqs_buckets": [1, 2, 4, 8, 16, 32]
+```
+
+- Passkey retrieval at 4k / 8k / 16k / 32k: 24 / 24.
+- TTFT at 4k / 8k / 16k / 32k prompt tokens: 548 / 1,072 / 2,129 / 4,245 ms.
+- Time per output token at a decode batch of 1, at 4k to 32k context: 19.2-20.1 ms.
+- Peak output tok/s: 316 (4096 / 256), 192 (8192 / 256), 102 (16384 / 256), 51 (32000 / 256).
+- A BF16 KV cache does not fit the long-prompt load at 8k and above.
+
+## 5B. Serve (path B, SDK 2.34)
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 MUSE_GLIMMER_IMPL=optimized
+export MUSE_GLIMMER_FP8=mlp MUSE_GLIMMER_KV_SCALES=$PWD/kv_scales.json
+export MUSE_GLIMMER_VIS_SMALL_BLOCK=1 MUSE_GLIMMER_VIS_MLP=nki MUSE_GLIMMER_VIS_LN=fused
+export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.21
+export VLLM_NEURON_BARRIER_TIMEOUT=28800
+
+vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-size 4 \
+  --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 64 \
+  --kv-cache-dtype fp8 --max-logprobs 0 --no-enable-prefix-caching \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' --mm-processor-kwargs '{"max_image_tokens": 1024}' \
+  --reasoning-parser muse_glimmer \
+  --additional-config '{
+    "neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096, 8192],
+                      "num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64],
+                      "decode_context_length_buckets": [4096],
+                      "on_device_sampling_config": {"all_greedy": true}},
+    "encoder_neuron_config": {"encoder_attention_block_size": 4096,
+                              "num_encoder_input_buckets": [1024, 2048, 3072, 4096],
+                              "encoder_cache_num_blocks": 8193, "tp_size": 4}}' \
+  --port 8000
+```
+
+- **Set `MUSE_GLIMMER_IMPL` in the shell that runs `vllm serve`,** so the API server and the engine processes both see it. Without it, the package serves its plain-PyTorch reference implementation, which is validated only at `--max-model-len 2048` and one sequence.
+- The first start compiles for about 45 minutes.
+- **`encoder_neuron_config`** replaces 0.29's `vision_neuron_config`.
+- **`NEURON_SKIP_EFA_AFFINITY=1`** is required on trn2.3xlarge, which has no EFA device. Without it, vllm-neuron 0.32 stops at startup with `No EFA device found`.
+
+Measured on trn2.3xlarge with this config (no failed requests):
+
+| Metric | Result |
+|---|---|
+| Time per output token, single request | 20.2-21.0 ms |
+| TTFT at 1k / 4k / 8k prompt tokens | 116 / 425 / 844 ms |
+| 128 / 128 output tok/s at concurrency 32 / 64 / 128 | **667** / 658 / 643 |
+| 1024 / 1024 output tok/s at concurrency 32 / 64 / 128 | **814** / 796 / 777 |
+| GSM8K (200 questions, chat, greedy) | 92.5 % |
+
+Throughput stops growing at about 32 concurrent requests. vllm-neuron 0.32 admits and pages the sliding-window layers like full-attention layers, so `--max-num-seqs` above 64 gives nothing yet.
+
+The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-optimized-032/contrib/models/muse_glimmer/README.md). Two of them stay off on 0.32:
+- `MUSE_GLIMMER_KV_PACKED`: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size.
+- `MUSE_GLIMMER_KV_INKERNEL`: the in-kernel decode KV write is far slower on 0.32.
+
+## Test the server
 
 ```bash
 python - <<'PY'
@@ -119,29 +227,16 @@ img = Image.new("RGB", (896, 672), "white"); d = ImageDraw.Draw(img)
 d.ellipse((100, 100, 400, 400), fill="red"); d.rectangle((500, 200, 800, 550), fill="blue")
 buf = io.BytesIO(); img.save(buf, format="PNG")
 url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-body = {"model": "muse", "max_tokens": 128, "messages": [{"role": "user", "content": [
+body = {"model": "muse", "max_tokens": 256, "messages": [{"role": "user", "content": [
     {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "Describe this image."}]}]}
 req = urllib.request.Request("http://localhost:8000/v1/chat/completions", json.dumps(body).encode(),
                              {"Content-Type": "application/json"})
-print(json.load(urllib.request.urlopen(req))["choices"][0]["message"]["content"])
+msg = json.load(urllib.request.urlopen(req))["choices"][0]["message"]
+print(msg.get("content") or msg.get("reasoning_content"))
 PY
 ```
 
-**BF16 instead of FP8** (output closest to the HF reference):
-- Remove `MUSE_GLIMMER_FP8`, `MUSE_GLIMMER_KV_SCALES` and `--kv-cache-dtype fp8`.
-- Set `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.15` and `--max-num-seqs 16`.
-- Use `"num_seqs_buckets": [1, 2, 4, 8, 16]` and `"num_vision_tokens_buckets": [4096]`.
-
-BF16 has room for 16 sequences: 27 ms per output token, 184-455 peak output tok/s.
-
-**Settings that matter:**
-- **KV cap.** The default `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (0.30) leaves no device memory for the compiled graphs, and the server fails to load. Use the values above. At `--max-num-seqs 128`, 0.27 runs out of runtime DMA memory on 6000-token prompts late in a full load test; 0.21 is clean and has the same peak throughput.
-- **Encoder cache.** Many concurrent small images need about 4 cache blocks per concurrent image (`encoder_cache_num_blocks`). Too few gives `Encoder cache full` and the engine stops.
-- **Validate before changing caps or buckets.** If you change the KV cap, `max_num_seqs` or the bucket lists, run a load test that touches every bucket before trusting it. Runtime DMA buffers are allocated the first time each graph runs, so a short test can pass while full load fails with `status=4`.
-- **`VLLM_NEURON_SWA_ALIGN_TOKENS=4096`** makes sliding-window decode move larger KV chunks (+12-14 % throughput under load). Keep it below `--max-model-len`.
-- **Videos** can use up to 96 frames at `--max-model-len 8192`. They need `"video": 1` in `--limit-mm-per-prompt` and a vision bucket large enough for the frame count. See the model README.
-
-## 6. Optional: DFlash speculative decoding (lower latency at low concurrency)
+## 6. Optional: DFlash speculative decoding (path A, lower latency at low concurrency)
 
 DFlash was validated with vLLM's offline engine. This is the configuration that was measured:
 
@@ -168,19 +263,19 @@ print(out[0].outputs[0].text)
 
 On natural text the drafter averages about 4.1 accepted tokens per step (256 output tokens):
 
-| Concurrency | recommended server (no DFlash) | DFlash server |
+| Concurrency | Recommended server (no DFlash) | DFlash |
 |---|---|---|
-| 1 | 47 tok/s | 133 tok/s |
-| 4 | 134 tok/s | 294 tok/s |
-| 8 | 311 tok/s | 377 tok/s |
-| 16 | 560 tok/s | 459 tok/s |
+| 1 | 52 tok/s | 133 tok/s |
+| 4 | 133 tok/s | 294 tok/s |
+| 8 | 337 tok/s | 377 tok/s |
+| 16 | 631 tok/s | 459 tok/s |
 
 **Scope:**
 - **Latency, not maximum throughput.** DFlash runs with a smaller KV cap and stops helping above about 8 concurrent requests. For mixed traffic, run both servers and route by load.
 - **DFlash with the FP8 KV cache does not fit** in device memory on trn2.3xlarge. Keep the KV cache BF16 for DFlash. The admission and early-free settings work with it; the ring does not.
 - **Text only:** images with DFlash have not been tested.
 - **Offline engine only:** `vllm serve` with DFlash was not separately validated.
-- **Long prompts:** the vllm-neuron branch block-aligns prefill chunks under speculative decoding. Without that, prompts longer than one chunk gave wrong output.
+- **Path B:** vllm-neuron 0.32 has no DFlash support for this model yet.
 
 ## Accuracy
 
@@ -188,14 +283,17 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 
 | Config | Prompts with all 16 tokens equal to HF |
 |---|---|
-| BF16 | 66/66 |
-| FP8 MLP | 61-63/66 |
-| FP8 MLP + FP8 KV (recommended) | 58-59/66 |
+| BF16 (path A) | 66/66 |
+| FP8 MLP (path A) | 61-63/66 |
+| FP8 MLP + FP8 KV (path A, recommended) | 58-59/66 |
+| FP8 MLP + FP8 KV (path B) | 60/66 |
 
-The first token matched on every prompt in every config, and every divergence was a near-tie: HF's top two tokens were within the FP8 noise. FP8 is close to BF16 but not identical, so run a task-level eval on your data before relying on it.
+- The prompt token ids and the first generated token matched HF on every prompt in every config.
+- Every divergence was a near-tie: HF's top two tokens were within the FP8 noise.
+- FP8 is close to BF16 but not identical, so run a task-level eval on your data before relying on it.
 
 ## Limitations
 
-- Tested only on trn2.3xlarge at TP=4, `--max-model-len` 8192, with prefix caching off.
+- Tested only on trn2.3xlarge at TP=4 with prefix caching off. Context lengths tested: 8192 (paths A and B) and 32768 (path A).
 - DFlash has not been tested together with the FP8 KV cache or with images.
-- Changing the KV cap or `--max-num-seqs` recompiles every graph.
+- Changing the KV cap, `--max-num-seqs` or the bucket lists recompiles every graph.
