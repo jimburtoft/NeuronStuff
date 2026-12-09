@@ -28,6 +28,7 @@ Compared with the DLAMI's stock plugin (BF16), same instance:
 - **FP8 KV cache**: 1.51M tokens of KV cache, twice the BF16 cache, at the same speed.
 - **No `--hf-overrides` and no `NEURON_SKIP_EFA_AFFINITY`** needed. The published checkpoint starts as is.
 - **GSM8K accuracy**: 0.896 with FP8 (stock BF16 plugin: 0.876).
+- **16K context** works with the same branches (needle retrieval to 15K tokens, GSM8K 0.884). See [16K context](#optional-16k-context---max-model-len-16384).
 
 ### Why a branch, and for how long
 
@@ -325,6 +326,72 @@ Random prompts, 128 output tokens, output tokens/s:
 
 ---
 
+### Optional: 16K context (`--max-model-len 16384`)
+
+The same branches serve 16K-token requests with no code changes. Recommended command (FP8 KV cache, see the
+notes below the table for why):
+
+```bash
+vllm serve ~/models/gpt-oss-20b \
+  --tensor-parallel-size 4 \
+  --max-model-len 16384 \
+  --max-num-batched-tokens 2048 \
+  --max-num-seqs 128 \
+  --block-size 128 \
+  --no-enable-prefix-caching \
+  --kv-cache-dtype fp8 \
+  --additional-config '{"neuron_config": {
+      "quantization": "fp8",
+      "fp8_packed_kv": true,
+      "num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
+      "decode_context_length_buckets": [1024, 2048, 4096, 8192, 12288],
+      "on_device_sampling_config": {"all_greedy": true}}}'
+```
+
+(With `NEURON_LOGICAL_NC_CONFIG=2` set, as in step 4.) Compared with step 4, this sets `--max-model-len 16384`, a
+decode bucket list for 16K, and the FP8 KV cache. For the BF16 KV cache, drop `--kv-cache-dtype fp8` and
+`"fp8_packed_kv": true` and use `--max-num-seqs 64`. Every value in `decode_context_length_buckets` must be below
+`--max-model-len`. The full 16K context is always compiled as the last bucket. EAGLE3 also works at 16K (below).
+
+Checked on a fresh trn2.3xlarge from the 2.34 DLAMI (2026-12-09):
+
+- **Correct to 15K tokens.** A fact was hidden at 2-98 % depth in prompts of about 7K, 13K, 15K and 15.4K tokens,
+  and the model was asked for it. It found the fact every time: 21 of 21, across the BF16 KV cache, the FP8 KV cache and EAGLE3.
+- **GSM8K-CoT (250 questions):** 0.880 with the BF16 KV cache, 0.884 with the FP8 KV cache, 0.872 with EAGLE3.
+  The 8K numbers are 0.864-0.896, so accuracy is the same.
+- **KV cache:** 914,571 tokens (55 full-length 16K requests at once). With the FP8 KV cache it is 1,829,243 tokens (111).
+- **First start:** 63 minutes (82 minutes with the FP8 KV cache), against about 53 minutes at 8K. There are more decode graphs to compile.
+- No out-of-bounds errors, hangs or tracebacks.
+
+Random prompts, output tokens/s (time to first token p50, decode step p50):
+
+| Prompt / output tokens, concurrent requests | 16K, BF16 KV | 16K, FP8 KV | 8K guide config |
+|---|---:|---:|---:|
+| 15,000 / 256, 1 | 97.5 (1.2 s, 5.6 ms) | 97.6 | - |
+| 15,000 / 256, 16 | 171 (9.8 s) | 174 | - |
+| 15,000 / 256, 64 | 190 (38 s) | 199 | - |
+| 8,000 / 256, 1 | 127 (0.6 s, 5.6 ms) | 128 | - |
+| 8,000 / 256, 16 | 291 | 295 | - |
+| 8,000 / 256, 64 | 352 | 375 | - |
+| 128 / 128, 64 | 1,145-1,157 | 1,334 | 1,298 |
+| 512 / 128, 64 | 939-1,003 | 1,138 | 1,119 |
+
+- **A 16K server decodes as fast as the 8K one.** One request decodes at 5.5-5.6 ms per token with an 8K or a
+  15K-token prompt, the same as on the 8K guide config. (8,000 + 256 tokens does not fit an 8K server, so that
+  column is empty.)
+- **15K prompts are limited by prefill** once more than one request runs: about 13,500 prompt tokens/s, with
+  prompts processed in 2,048-token chunks. Expect seconds of waiting before the first token under load.
+- **Short prompts are ~11 % slower at 64 concurrent requests with the BF16 KV cache** (1,145 vs 1,298 tokens/s at
+  128-token prompts). The scheduler admits only as many requests as fit at full length, and 16K with the BF16
+  cache fits 55. The log says `max_num_seqs (64) exceeds worst-case KV cache capacity (55 ...)`. With the FP8 KV
+  cache, 111 fit and short prompts run at full speed. So for 16K, use the FP8 KV cache. If
+  most requests are short and you don't need 16K, keep the 8K config.
+- EAGLE3 at 16K (`--max-num-seqs 16`, `"num_seqs_buckets": [1, 4, 16]`) gives 226 / 418 / 961 tokens/s on chat prompts
+  at 1 / 4 / 16 requests, the same as at 4K. It does not help on random 15K-token prompts (87 vs 98 tokens/s at 1
+  request).
+
+---
+
 ## Results
 
 trn2.3xlarge, public SDK 2.34 packages, TP=4, LNC=2, Model Runner V2 (the default), `max_model_len` 8192,
@@ -382,6 +449,10 @@ and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
   run. Use `--max-num-seqs 1` if you need bit-identical output for comparisons.
 - **The compile cache does not track kernel source.** After you change the NKI Library install, run
   `rm -rf ~/.cache/neuron_libtorch`, or you keep running the old kernels.
+- **DFlash speculative decoding is not supported yet.** With
+  [`z-lab/gpt-oss-20b-DFlash`](https://huggingface.co/z-lab/gpt-oss-20b-DFlash) the server fails at start-up with
+  `size mismatch for model.layers.0.self_attn.qkv_proj_weight ... [2880, 1280] ... [3072, 1280]`. The plugin's DFlash
+  draft does not support this draft's layout yet: the hidden size padding, attention biases and YaRN RoPE. Use EAGLE3.
 - **No EFA warning to worry about.** trn2.3xlarge has no EFA. The branch logs a warning and continues.
 
 ## Troubleshooting
