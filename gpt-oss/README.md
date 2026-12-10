@@ -449,10 +449,26 @@ and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
   run. Use `--max-num-seqs 1` if you need bit-identical output for comparisons.
 - **The compile cache does not track kernel source.** After you change the NKI Library install, run
   `rm -rf ~/.cache/neuron_libtorch`, or you keep running the old kernels.
-- **DFlash speculative decoding is not supported yet.** With
-  [`z-lab/gpt-oss-20b-DFlash`](https://huggingface.co/z-lab/gpt-oss-20b-DFlash) the server fails at start-up with
-  `size mismatch for model.layers.0.self_attn.qkv_proj_weight ... [2880, 1280] ... [3072, 1280]`. The plugin's DFlash
-  draft does not support this draft's layout yet: the hidden size padding, attention biases and YaRN RoPE. Use EAGLE3.
+- **DFlash speculative decoding works, but EAGLE3 is faster on Trainium2 for this model.** The DFlash draft
+  [`z-lab/gpt-oss-20b-DFlash`](https://huggingface.co/z-lab/gpt-oss-20b-DFlash) needs the branch
+  [`jimburtoft/vllm-neuron@dflash-general-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/dflash-general-0.32)
+  (install it in step 2 instead of `gptoss-trn2-perf-0.32`; it contains that branch). It adds DFlash drafts with
+  attention bias, YaRN RoPE and a padded target hidden size, and Mixture-of-Experts and sliding-window targets. Use
+  the step 4 command with `--max-model-len 4096 --max-num-seqs 16`, `"num_seqs_buckets": [1, 4, 16]`,
+  `"decode_context_length_buckets": [1024, 2048]` and
+  `--speculative-config '{"method": "dflash", "model": "z-lab/gpt-oss-20b-DFlash", "num_speculative_tokens": 7}'`.
+  Measured on trn2.3xlarge (2026-12-10), natural-length chat and math prompts (~380 output tokens), output tokens/s:
+
+  | Concurrent requests | 1 | 4 | 16 |
+  |---|---:|---:|---:|
+  | No speculation | 183 | 416 | 685 |
+  | **EAGLE3, 1 token** | **246** | 440 | **946** |
+  | DFlash, 7 tokens | 201 | **484** | 572 |
+  | DFlash, 3 tokens | 235 | 398 | 591 |
+
+  The draft is accepted far more often than EAGLE3 (3.6 vs 1.7 tokens per step; 4.4-4.6 on GSM8K), but every step
+  verifies 8 tokens per request, and the MoE layers of the verify step get expensive as the batch grows. GSM8K-CoT
+  (250 questions): 0.872. Keep EAGLE3 unless you serve about 4 requests at a time.
 - **No EFA warning to worry about.** trn2.3xlarge has no EFA. The branch logs a warning and continues.
 
 ## Troubleshooting
