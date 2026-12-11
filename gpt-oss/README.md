@@ -453,9 +453,11 @@ and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
   `rm -rf ~/.cache/neuron_libtorch`, or you keep running the old kernels.
 - **DFlash speculative decoding works.** It needs the branch
   [`jimburtoft/vllm-neuron@dflash-general-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/dflash-general-0.32)
-  (install it in step 2 instead of `gptoss-trn2-perf-0.32`; it contains that branch) and, for speed, the kernel branch
-  [`jimburtoft/nki-library@attention-block-tkg-qk-norm-small-d-head`](https://github.com/jimburtoft/nki-library/tree/attention-block-tkg-qk-norm-small-d-head)
-  (based on the `2.34` tag; it lets the decode-attention kernel run the draft's 64-wide heads). Use the step 4 command with
+  (install it in step 2 instead of `gptoss-trn2-perf-0.32`; it contains that branch). The step 2 kernel branch
+  `gptoss-trn2-perf-2.34` already lets the decode-attention kernel run the draft's 64-wide heads (also published alone
+  on the `2.34` tag as
+  [`jimburtoft/nki-library@attention-block-tkg-qk-norm-small-d-head`](https://github.com/jimburtoft/nki-library/tree/attention-block-tkg-qk-norm-small-d-head)).
+  Use the step 4 command with
   `--max-model-len 4096 --max-num-seqs 16`, `"num_seqs_buckets": [1, 4, 16]`, `"decode_context_length_buckets": [1024, 2048]` and
   `--speculative-config '{"method": "dflash", "model": "z-lab/gpt-oss-20b-DFlash", "num_speculative_tokens": 7}'`.
   Prompts that end naturally (about 380 output tokens), trn2.3xlarge, output tokens/s (2026-12-11):
@@ -469,8 +471,8 @@ and 619 / 1,142 at 512-token prompts (16 / 64 concurrent requests), GSM8K 0.896.
 
   The DFlash draft is accepted more often than EAGLE3 at the same number of tokens (2.8 vs 2.6 tokens per step at 3), but
   it is an 8-layer model, so each draft step costs more. Use DFlash with 5-7 tokens around 4 concurrent requests
-  (+13-14 % over EAGLE3); otherwise EAGLE3 with 3 tokens. Without the kernel branch DFlash at 16 requests is about half as
-  fast. GSM8K-CoT (250 questions): 0.872.
+  (+13-14 % over EAGLE3); otherwise EAGLE3 with 3 tokens. With an nki-library that lacks this kernel change, DFlash at 16
+  requests is about half as fast. GSM8K-CoT (250 questions): 0.872.
 - **No EFA warning to worry about.** trn2.3xlarge has no EFA. The branch logs a warning and continues.
 
 ## Troubleshooting
