@@ -83,6 +83,12 @@ All runs used seq 4096, local batch 1, bf16, selective activation checkpointing 
 
 **The first step is slow.** It compiles every graph, which takes about 1-2 minutes. Compiled graphs are cached on disk, so later runs with the same configuration start quickly. Changing the sequence length, batch size, parallel layout or LNC triggers a recompile. Only static shapes are supported, so keep `seq_len` and `local_batch_size` fixed for a run.
 
+**Faster loss: `--loss.num_chunks 1` (or apply PR #20).** TorchTitan computes the output layer and the loss in 8 sequence chunks to save memory. With SimpleFSDP in torchtitan-neuron 2.34, each chunk re-gathers the output-layer weight and reduce-scatters its full fp32 gradient (1.56 GB for Qwen3-4B), so a step does 8 of each instead of 1. You can work around it either way:
+- Pass `--loss.num_chunks 1`. This measured 2,084 tok/s per rank (41.4 % MFU, +10.5 %) and uses 17.0 GiB of device memory instead of 13.1 GiB.
+- Apply [aws-neuron/torchtitan-neuron#20](https://github.com/aws-neuron/torchtitan-neuron/pull/20), which gathers the weight once and reduces the gradient once at any chunk count. Measured with that PR, the default 8 chunks give 2,001 tok/s per rank (39.7 %, 13.7 GiB), 4 chunks give 2,048 (40.7 %, 14.9 GiB), and 1 chunk gives 2,092 (41.6 %, 15.1 GiB).
+
+These are 30-step numbers. Run at least 150 steps and quote the steady-state median before comparing configurations.
+
 ## 4. Checkpoints
 
 TorchTitan saves with `torch.distributed.checkpoint`. A full checkpoint (model plus optimizer state) is about 47 GB.
