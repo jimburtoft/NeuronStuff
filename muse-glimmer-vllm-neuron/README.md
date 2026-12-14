@@ -7,8 +7,8 @@ Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-G
 | DLAMI | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.x* | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0* |
 | vLLM / vllm-neuron | 0.29.0 / 0.29.0.1.2.0 | 0.32.0 / 0.32.0.1.3.0 |
 | Model code | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): the model plus plugin (runner and scheduler) changes | [`jimburtoft/vllm-neuron@muse-glimmer-optimized-032`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-optimized-032): the model only, as a pip package from `contrib/models/muse_glimmer`; the plugin is unchanged |
-| 128 / 128 peak output | **1,919 tok/s** | 667 tok/s |
-| Single request, time per output token | **18.9 ms** | 20-21 ms |
+| 128 / 128 peak output | **1,919 tok/s** | 766 tok/s |
+| Single request, time per output token | 18.9 ms | **18.5 ms** |
 | Long context (32k, FP8 KV) | yes | not yet |
 
 Path A is faster at high concurrency because its plugin branch adds scheduler features that vllm-neuron 0.32 does not ship yet:
@@ -184,7 +184,7 @@ vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-
   --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 64 \
   --kv-cache-dtype fp8 --max-logprobs 0 --no-enable-prefix-caching \
   --limit-mm-per-prompt '{"image": 1, "video": 0}' --mm-processor-kwargs '{"max_image_tokens": 1024}' \
-  --reasoning-parser muse_glimmer \
+  --reasoning-parser muse_glimmer --disable-hybrid-kv-cache-manager \
   --additional-config '{
     "neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096, 8192],
                       "num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64],
@@ -199,23 +199,22 @@ vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-
 - **Set `MUSE_GLIMMER_IMPL` in the shell that runs `vllm serve`,** so the API server and the engine processes both see it. Without it, the package serves its plain-PyTorch reference implementation, which is validated only at `--max-model-len 2048` and one sequence.
 - The first start compiles for about 45 minutes.
 - **`encoder_neuron_config`** replaces 0.29's `vision_neuron_config`.
+- **`--disable-hybrid-kv-cache-manager`** makes every decode step about 10 % faster and lets the in-kernel KV write work. Without it, vLLM keeps the sliding-window and global layers in shared pooled buffers, and decode pays extra copies. It costs no throughput here: vLLM Neuron 0.32 does not use the memory it would save.
 - **`NEURON_SKIP_EFA_AFFINITY=1`** is required on trn2.3xlarge, which has no EFA device. Without it, vllm-neuron 0.32 stops at startup with `No EFA device found`.
 
 Measured on trn2.3xlarge with this config (no failed requests):
 
 | Metric | Result |
 |---|---|
-| Time per output token, single request | 20.2-21.0 ms |
+| Time per output token, single request | 18.5 ms |
 | TTFT at 1k / 4k / 8k prompt tokens | 116 / 425 / 844 ms |
-| 128 / 128 output tok/s at concurrency 32 / 64 / 128 | **667** / 658 / 643 |
-| 1024 / 1024 output tok/s at concurrency 32 / 64 / 128 | **814** / 796 / 777 |
-| GSM8K (200 questions, chat, greedy) | 92.5 % |
+| 128 / 128 output tok/s at concurrency 32 / 64 | 747 / **766** |
+| 1024 / 1024 output tok/s at concurrency 32 / 64 | 941 / **951** |
+| GSM8K (200 questions, chat, greedy) | 92.0-92.5 % |
 
-Throughput stops growing at about 32 concurrent requests. vllm-neuron 0.32 admits and pages the sliding-window layers like full-attention layers, so `--max-num-seqs` above 64 gives nothing yet.
+Throughput stops growing at about 32-64 concurrent requests. vllm-neuron 0.32 admits and pages the sliding-window layers like full-attention layers, so `--max-num-seqs` above 64 gives nothing yet. Each decode step at batch 32 also costs more than on path A (about 37 vs 27 ms).
 
-The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-optimized-032/contrib/models/muse_glimmer/README.md). Two of them stay off on 0.32:
-- `MUSE_GLIMMER_KV_PACKED`: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size.
-- `MUSE_GLIMMER_KV_INKERNEL`: the in-kernel decode KV write is far slower on 0.32.
+The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-optimized-032/contrib/models/muse_glimmer/README.md). Keep `MUSE_GLIMMER_KV_PACKED` off: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size, and turns off the in-kernel KV write.
 
 ## Test the server
 
@@ -286,7 +285,7 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 | BF16 (path A) | 66/66 |
 | FP8 MLP (path A) | 61-63/66 |
 | FP8 MLP + FP8 KV (path A, recommended) | 58-59/66 |
-| FP8 MLP + FP8 KV (path B) | 60/66 |
+| FP8 MLP + FP8 KV (path B) | 60-61/66 |
 
 - The prompt token ids and the first generated token matched HF on every prompt in every config.
 - Every divergence was a near-tie: HF's top two tokens were within the FP8 noise.
