@@ -4,7 +4,7 @@ Serve [`microsoft/phi-4`](https://huggingface.co/microsoft/phi-4) (14B) and
 [`microsoft/Phi-4-mini-instruct`](https://huggingface.co/microsoft/Phi-4-mini-instruct) (3.8B) on one `trn2.3xlarge`
 with vLLM, on the public **Neuron SDK 2.34 DLAMI** (`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`):
 vllm 0.32.0, vllm-neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866.0, nki 0.8.0. No NxD Inference, no container.
-Every command below was run as written on a fresh `trn2.3xlarge` from that DLAMI on 2026-12-05.
+Every command below was run as written on a fresh `trn2.3xlarge` from that DLAMI (2026-12-05 to 2026-12-15).
 
 vllm-neuron 0.32.0.1.3.0 ships a `contrib/models/phi3` for Phi-4-mini only (TP 1/2/4/8, BF16 KV cache). This guide
 installs two public branches that extend it:
@@ -20,19 +20,21 @@ plugin changes (the "contrib only" rows below).
 The contrib README on the branch has every option and the full validation report:
 **[contrib/models/phi3/README.md](https://github.com/jimburtoft/vllm-neuron/blob/phi3-trn2-perf-0.32/contrib/models/phi3/README.md)**.
 
-Measured on one Trainium2 device (TP 4, LNC 2) on the public DLAMI:
+Measured on one Trainium2 device (TP 4, LNC 2) on the public DLAMI. **Accuracy** is the default configuration
+(step 4); **performance** adds the opt-in options that can change greedy outputs or lower accuracy slightly:
 
-| Model | Setup | GSM8K-400 | Peak output tok/s, 128 in / 128 out | 1,024 in / 1,024 out | Per-token latency, 1 request |
+| Model | Configuration | GSM8K-400 | Peak output tok/s, 128 in / 128 out | 1,024 in / 1,024 out | Per-token latency, 1 request |
 |---|---|---|---|---|---|
-| Phi-4 | **all options** (step 4), 10k context | 96.5 % | **2,148** | **2,501** | **11.0 ms** |
-| Phi-4 | contrib only: packed FP8 KV + shared KV heads, 4k | 97.0 % | 1,389 | 1,868 | 14.4 ms |
-| Phi-4 | contrib only: BF16, 4k | 96.5 % | 801 | 842 | 15.5 ms |
-| Phi-4-mini | **all options** except FP8 MLP (step 4), 4k | 93.0 % | **4,321** | **4,776** | **5.5 ms** |
-| Phi-4-mini | contrib only: native, BF16, 4k | 94.25 % | 2,783 | 3,131 | 6.2 ms |
+| Phi-4 | **accuracy** (default), 10k context | **96.75 %** | 1,736 | 2,273 | 13.5 ms |
+| Phi-4 | performance (+ packed prefill, FP8 MLP), 10k | 96.5 % | **2,148** | **2,501** | **11.0 ms** |
+| Phi-4 | stock contrib path, BF16, 4k (for reference) | 96.5 % | 801 | 842 | 15.5 ms |
+| Phi-4-mini | **accuracy** (default), 4k | **93.5 %** | 3,173 | 3,658 | 6.4 ms |
+| Phi-4-mini | performance (+ packed FP8 KV, packed prefill), 4k | 93.0 % | **4,321** | **4,776** | **5.5 ms** |
+| Phi-4-mini | stock contrib, native, BF16, 4k (for reference) | 94.25 % | 2,783 | 3,131 | 6.2 ms |
 | Phi-4-mini | 16k context, packed FP8 KV, LongRoPE scaling | 93.0 % | | | |
 
 Needle retrieval (a 6-digit code in filler text) passes at 1k, 8k and 15.5k tokens in every 16k run. Phi-4 at 10k
-context: 521 tok/s at 8,192 in / 1,024 out.
+context, accuracy configuration: 555 tok/s at 4,096 in / 512 out, 465 at 8,192 in / 1,024 out.
 
 ---
 
@@ -139,13 +141,30 @@ export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 # use half of the free device 
 cores of 12 GB each), and TP 4 at LNC 1 uses half the device: Phi-4 then fails warmup with
 `Allocation Failure`.
 
-### Phi-4, all options (fastest Phi-4 setup, 10k context)
+There are two configurations per model:
 
-Needs the NKI Library branch.
+- **Accuracy (default).** Every option here keeps GSM8K at the stock BF16 level (within run-to-run noise) and
+  serves each prompt through the same attention graph as stock serving. Use these unless you have measured that
+  the performance options are acceptable for your traffic.
+  - Phi-4's default still uses the packed FP8 KV cache (GSM8K 96.75 % vs 96.5 % BF16). For BF16 KV everywhere, see
+    the note under the Phi-4 command.
+  - Real-peak KV admission, fused decode norms and the 256 decode context bucket change scheduling or fuse kernels;
+    they do not change the math.
+- **Performance (opt-in).** Adds two options that trade a little exactness for throughput:
+  - **Packed prefill** (`VLLM_NEURON_MAX_PREFILLS_PER_BATCH`): several short prompts share one prefill step. With
+    segmented prefill on (any `--max-model-len` above `--max-num-batched-tokens`), a packed step runs a different
+    attention graph than an unpacked one, so **greedy outputs can differ** from unpacked serving. GSM8K was
+    unchanged in our runs; the difference is under investigation upstream.
+  - **FP8 MLP weights** (`VLLM_NEURON_FP8_ROW_MLP=1`), quantized at load. Phi-4: no measurable GSM8K change.
+    Phi-4-mini: -1.25 points (93.0 -> 91.75 %).
+
+### Phi-4, accuracy (default, 10k context)
+
+Needs the NKI Library branch (packed FP8 KV cache).
 
 ```bash
-PHI3_SHARED_KV=1 VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 VLLM_NEURON_FP8_ROW_MLP=1 \
-VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512 \
+VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.4 \
+PHI3_SHARED_KV=1 VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 \
 vllm serve ~/models/phi-4 --served-model-name phi --tensor-parallel-size 4 \
     --max-model-len 10240 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
     --kv-cache-dtype fp8_e4m3 \
@@ -157,48 +176,46 @@ vllm serve ~/models/phi-4 --served-model-name phi --tensor-parallel-size 4 \
 
 First start compiles 35 decode graphs: about 100 minutes.
 
-### Phi-4-mini, all options (4k context)
+`VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.4` (instead of 0.5) for this configuration: with the BF16 MLP weights
+there is less device memory left, and at 0.5 the runtime ran out of device memory for DMA rings on the first 4k-
+token request (`Failed to allocate DEVICE memory ... usage: dma rings io`). 0.4 leaves room and still holds 308,672
+KV tokens (30 full 10k requests).
+
+**Performance option:** add these environment variables to the same command (0.5 then works, because the FP8 MLP
+weights are half the size):
+
+```bash
+VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 \
+VLLM_NEURON_FP8_ROW_MLP=1 VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512
+```
+
+Without the NKI Library branch, use a BF16 KV cache: drop `--kv-cache-dtype` and `"fp8_packed_kv"` (and
+`PHI3_SHARED_KV`, which only helps a smaller FP8 cache fit more requests).
+
+### Phi-4-mini, accuracy (default, 4k context)
 
 ```bash
 VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 \
-VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512 \
 vllm serve ~/models/Phi-4-mini-instruct --served-model-name phi --tensor-parallel-size 4 \
     --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
-    --kv-cache-dtype fp8_e4m3 \
     --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
         "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [256, 512, 1024, 2048],
-        "decode_context_min_batch": {"256": 4}, "fp8_packed_kv": true,
+        "decode_context_min_batch": {"256": 4},
         "on_device_sampling_config": {"max_top_k": 32}}}'
 ```
 
-Adding `VLLM_NEURON_FP8_ROW_MLP=1` gives 4,511 / 5,094 tok/s at 91.75 % GSM8K.
+BF16 KV cache, native implementation. For the highest accuracy at 4k this matches the stock contrib (94.25 %
+GSM8K).
 
-### Phi-4-mini, 4k context, native implementation (BF16 KV)
-
-```bash
-vllm serve ~/models/Phi-4-mini-instruct --served-model-name phi --tensor-parallel-size 4 \
-    --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
-    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
-        "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [1024, 2048],
-        "on_device_sampling_config": {"max_top_k": 32}}}'
-```
-
-### Phi-4, packed FP8 KV cache and shared KV heads (fastest Phi-4 setup)
-
-Needs the NKI Library branch.
+**Performance option:** add a packed FP8 KV cache (`--kv-cache-dtype fp8_e4m3` and `"fp8_packed_kv": true`, which
+selects the Llama 3-backed implementation) and packed prefill:
 
 ```bash
-PHI3_SHARED_KV=1 \
-vllm serve ~/models/phi-4 --served-model-name phi --tensor-parallel-size 4 \
-    --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
-    --kv-cache-dtype fp8_e4m3 \
-    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
-        "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [1024, 2048],
-        "fp8_packed_kv": true, "on_device_sampling_config": {"max_top_k": 32}}}'
+VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACKED_PREFILL_MAX_TOKENS=512
 ```
 
-For a BF16 KV cache, drop `PHI3_SHARED_KV=1`, `--kv-cache-dtype` and `"fp8_packed_kv"`. That works with the DLAMI's
-own NKI Library.
+That gives 4,321 / 4,776 tok/s at 93.0 % GSM8K. Adding `VLLM_NEURON_FP8_ROW_MLP=1` as well: 4,511 / 5,094 tok/s at
+91.75 %.
 
 ### Phi-4-mini, 16k context
 
@@ -212,6 +229,10 @@ vllm serve ~/models/Phi-4-mini-instruct --served-model-name phi --tensor-paralle
         "kv_segment_size_buckets": [8192], "fp8_packed_kv": true,
         "on_device_sampling_config": {"max_top_k": 32}}}'
 ```
+
+No packed prefill and no FP8 MLP. Above `--max-model-len 4096` Phi-4-mini uses its LongRoPE long factors, which
+cost some short-prompt accuracy; `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` recovers most of it (see Notes). Use the
+4k configuration if you do not need the longer context.
 
 The first start compiles every graph: about 15-25 minutes for Phi-4-mini, 35 minutes for Phi-4. Later starts with the
 same settings reuse the compile cache and take a few minutes.
@@ -227,15 +248,18 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/
 
 ## Results
 
-### All options (`phi3-trn2-perf-0.32`)
+### Accuracy and performance configurations (`phi3-trn2-perf-0.32`)
 
-| Model | Context | GSM8K-400 | 128/128 | 1k/1k | 4k/512 | 8k/1k | TPOT, 1 request |
-|---|---|---|---|---|---|---|---|
-| Phi-4 | 10k | 96.5 % | 2,148 | 2,501 | 618 | 521 | 11.0 ms |
-| Phi-4-mini, FP8 MLP off | 4k | 93.0 % | 4,321 | 4,776 | | | 5.5 ms |
-| Phi-4-mini, FP8 MLP on | 4k | 91.75 % | 4,511 | 5,094 | | | 5.2 ms |
+| Model | Configuration | Context | GSM8K-400 | 128/128 | 1k/1k | 4k/512 | 8k/1k | TPOT, 1 request |
+|---|---|---|---|---|---|---|---|---|
+| Phi-4 | accuracy (default) | 10k | 96.75 % | 1,736 | 2,273 | 555 | 465 | 13.5 ms |
+| Phi-4 | performance | 10k | 96.5 % | 2,148 | 2,501 | 618 | 521 | 11.0 ms |
+| Phi-4-mini | accuracy (default) | 4k | 93.5 % | 3,173 | 3,658 | | | 6.4 ms |
+| Phi-4-mini | performance, FP8 MLP off | 4k | 93.0 % | 4,321 | 4,776 | | | 5.5 ms |
+| Phi-4-mini | performance, FP8 MLP on | 4k | 91.75 % | 4,511 | 5,094 | | | 5.2 ms |
 
-At 128/128 both models were still rising at `--max-num-seqs 128` (the largest compiled batch).
+Peaks at concurrency 128 (the largest compiled batch) for 128/128 and 1k/1k, where throughput was still rising.
+The long-prompt shapes peaked earlier (4k/512 at 64, 8k/1k at 32).
 
 ### Contrib only
 
@@ -276,6 +300,11 @@ The contrib's 24 CPU unit tests pass on the DLAMI (`VLLM_NEURON_CPU_MODE=1 pytes
 - **Shared KV heads (Phi-4).** Phi-4 has 40 Q heads and 10 KV heads. At TP 4 the default replicates the KV heads
   (10 -> 20). `PHI3_SHARED_KV=1` gives each rank only the 3 KV heads its 10 Q heads use (adjacent ranks share
   one): same weight bytes, 40 % less KV cache per token.
+- **Why packed prefill is opt-in.** A packed step runs the full-prefill attention graph over several prompts at
+  once, while an unpacked step with segmented prefill runs the segmented graph. Both are correct to within
+  rounding, but the rounding differs, so a greedy run can pick a different token at some step and diverge from
+  there. GSM8K was unchanged in our runs; whether either path is closer to an fp32 reference is being checked
+  upstream. If you need outputs identical to unpacked serving, leave it off.
 - **Phi-4 with a packed FP8 KV cache needs the NKI Library branch.** With the DLAMI's own NKI Library, compilation
   fails with `NCC_IBIR229 State buffer allocation failed`. Phi-4-mini's packed FP8 KV cache works with either.
 - **No EFA on trn2.3xlarge.** Without `NEURON_SKIP_EFA_AFFINITY=1` the workers stop with
