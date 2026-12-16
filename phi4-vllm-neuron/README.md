@@ -4,7 +4,7 @@ Serve [`microsoft/phi-4`](https://huggingface.co/microsoft/phi-4) (14B) and
 [`microsoft/Phi-4-mini-instruct`](https://huggingface.co/microsoft/Phi-4-mini-instruct) (3.8B) on one `trn2.3xlarge`
 with vLLM, on the public **Neuron SDK 2.34 DLAMI** (`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`):
 vllm 0.32.0, vllm-neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866.0, nki 0.8.0. No NxD Inference, no container.
-Every command below was run as written on a fresh `trn2.3xlarge` from that DLAMI (2026-12-05 to 2026-12-15).
+Every command below was run as written on a fresh `trn2.3xlarge` from that DLAMI (2026-12-05 to 2026-12-16).
 
 vllm-neuron 0.32.0.1.3.0 ships a `contrib/models/phi3` for Phi-4-mini only (TP 1/2/4/8, BF16 KV cache). This guide
 installs two public branches that extend it:
@@ -33,8 +33,10 @@ Measured on one Trainium2 device (TP 4, LNC 2) on the public DLAMI. **Accuracy**
 | Phi-4-mini | stock contrib, native, BF16, 4k (for reference) | 94.25 % | 2,783 | 3,131 | 6.2 ms |
 | Phi-4-mini | 16k context, packed FP8 KV, LongRoPE scaling | 93.0 % | | | |
 
-Needle retrieval (a 6-digit code in filler text) passes at 1k, 8k and 15.5k tokens in every 16k run. Phi-4 at 10k
-context, accuracy configuration: 555 tok/s at 4,096 in / 512 out, 465 at 8,192 in / 1,024 out.
+Every configuration was tested up to its `--max-model-len`, including each model's maximum (Phi-4 16,384,
+Phi-4-mini 131,072): needle retrieval passes at every length, with no failed requests (see "Tested to each
+model's maximum sequence length"). Phi-4 at 10k context, accuracy configuration: 555 tok/s at 4,096 in / 512 out,
+465 at 8,192 in / 1,024 out.
 
 ---
 
@@ -192,6 +194,23 @@ VLLM_NEURON_FP8_ROW_MLP=1 VLLM_NEURON_MAX_PREFILLS_PER_BATCH=16 VLLM_NEURON_PACK
 Without the NKI Library branch, use a BF16 KV cache: drop `--kv-cache-dtype` and `"fp8_packed_kv"` (and
 `PHI3_SHARED_KV`, which only helps a smaller FP8 cache fit more requests).
 
+### Phi-4, accuracy, full 16k context (the model maximum)
+
+```bash
+VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.4 \
+PHI3_SHARED_KV=1 VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_FUSE_DECODE_NORMS=1 \
+vllm serve ~/models/phi-4 --served-model-name phi --tensor-parallel-size 4 \
+    --max-model-len 16384 --max-num-batched-tokens 2048 --max-num-seqs 32 --no-enable-prefix-caching \
+    --kv-cache-dtype fp8_e4m3 \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
+        "num_seqs_buckets": [1, 4, 16, 32], "decode_context_length_buckets": [256, 512, 1024, 2048, 4096, 8192],
+        "decode_context_min_batch": {"256": 4}, "fp8_packed_kv": true,
+        "on_device_sampling_config": {"max_top_k": 32}}}'
+```
+
+`--max-num-seqs 32` keeps the compile at about 70 minutes; 16k-token requests peak at 16-32 concurrent anyway.
+The same performance option applies (with `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5`).
+
 ### Phi-4-mini, accuracy (default, 4k context)
 
 ```bash
@@ -260,6 +279,27 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/
 
 Peaks at concurrency 128 (the largest compiled batch) for 128/128 and 1k/1k, where throughput was still rising.
 The long-prompt shapes peaked earlier (4k/512 at 64, 8k/1k at 32).
+
+### Tested to each model's maximum sequence length
+
+Phi-4's `max_position_embeddings` is 16,384; Phi-4-mini's is 131,072. Every serve command above was run as
+written and checked with prompts up to its `--max-model-len` (minus the output tokens). Needle retrieval: a 6-digit
+code at a random depth in filler text, 3 prompts per length. All requests completed; the engine stayed up
+through every run.
+
+| Configuration | `--max-model-len` | Needle (longest prompt) | GSM8K-400 | Long-prompt throughput (peak) |
+|---|---|---|---|---|
+| Phi-4 accuracy (10k command) | 10,240 | 12/12 (10,121 tokens) | 96.75 % | 9,216 in / 1,000 out: 399 tok/s |
+| Phi-4 accuracy (16k command) | **16,384** | 12/12 (16,271 tokens) | 96.75 % | 8,192/1,024: 388; 15,360/1,000: 219 tok/s |
+| Phi-4 performance | **16,384** | 12/12 (16,271 tokens) | 96.5 % | 8,192/1,024: 429; 15,360/1,000: 242 tok/s |
+| Phi-4-mini 16k command | 16,384 | 9/9 (16,267 tokens) | 93.0 % | 15,360/1,000: 649 tok/s |
+| Phi-4-mini, long-context recipe | **131,072** | 12/12 (130,780 tokens) | 88.75 % | 129,024/1,024: 43 tok/s at 4 concurrent (TTFT 14.6 s at 1) |
+
+At `--max-model-len 131072`, `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` has no effect (the full long-factor set is
+the right one), so short-prompt GSM8K is the long-factor 88.75 %. Use the 4k or 16k configuration unless you need
+the full context. The 128k recipe: `--max-model-len 131072 --max-num-batched-tokens 8192 --max-num-seqs 4`,
+`"num_seqs_buckets": [1, 2, 4]`, `"decode_context_length_buckets": [32768, 65536]`,
+`"kv_segment_size_buckets": [8192]`, packed FP8 KV.
 
 ### Contrib only
 
