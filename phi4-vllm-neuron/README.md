@@ -12,7 +12,7 @@ installs two public branches that extend it:
 | Branch | What it is |
 |---|---|
 | [`jimburtoft/vllm-neuron@phi3-trn2-perf-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-perf-0.32) | vllm-neuron 0.32.0.1.3.0 (the DLAMI's version). Its `contrib/models/phi3` gains **Phi-4** (10 KV heads at TP 4), a Llama 3-backed implementation with the **packed FP8 KV cache**, **shared KV heads** for Phi-4, opt-in **LongRoPE scaling**, and a fix for Phi-4-mini **retrieval past 4k tokens**. The plugin gains **packed prefill**, **real-peak KV admission**, **fused decode norms**, **FP8 MLP weights** quantized at load, and **decode context buckets from 256** |
-| [`jimburtoft/nki-library@phi3-trn2-2.34`](https://github.com/jimburtoft/nki-library/tree/phi3-trn2-2.34) | NKI Library 2.34 plus one change: the prefill QKV kernel's SBUF budget for the packed FP8 KV write. Needed for **Phi-4 with a packed FP8 KV cache**. See [`PHI3_TRN2_PATCHES.md`](https://github.com/jimburtoft/nki-library/blob/phi3-trn2-2.34/PHI3_TRN2_PATCHES.md) |
+| [`jimburtoft/nki-library@phi3-trn2-2.34`](https://github.com/jimburtoft/nki-library/tree/phi3-trn2-2.34) | NKI Library 2.34 plus one change: the prefill QKV kernel's SBUF budget for the packed FP8 KV write. Needed for **Phi-4 with a packed FP8 KV cache**. The fix has been submitted to the NKI Library but is **not in a public release yet**; until it ships, Phi-4 with a packed FP8 KV cache works only with this branch. See [`PHI3_TRN2_PATCHES.md`](https://github.com/jimburtoft/nki-library/blob/phi3-trn2-2.34/PHI3_TRN2_PATCHES.md) |
 
 [`phi3-trn2-0.32`](https://github.com/jimburtoft/vllm-neuron/tree/phi3-trn2-0.32) is the same contrib without the
 plugin changes (the "contrib only" rows below).
@@ -162,7 +162,8 @@ There are two configurations per model:
 
 ### Phi-4, accuracy (default, 10k context)
 
-Needs the NKI Library branch (packed FP8 KV cache).
+Needs the NKI Library branch (packed FP8 KV cache; the fix is not in a public NKI Library release yet). For a
+setup that uses only released components, use the BF16 KV variant described after the command.
 
 ```bash
 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.4 \
