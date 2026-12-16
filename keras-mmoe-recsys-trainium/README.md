@@ -1,0 +1,181 @@
+# Training a Keras multi-task MoE recommender on Trainium2 (no NxD, JAX backend)
+
+This walkthrough trains a small multi-task Mixture-of-Experts recommender (MMoE) end to end on AWS Trainium2. The
+model is written in Keras 3 and runs on the JAX backend. The guide covers:
+- how to move a TensorFlow/Keras recommender onto Trainium;
+- a trainer with a fast sparse-embedding update path;
+- a checker that finds Trainium blockers in your own Keras model before you rent hardware.
+
+It uses only public software: the Neuron SDK 2.34 DLAMI (`jax 0.11.2` + `jax_neuronx`) plus Keras 3 and optax from
+pip. No NxD, no custom kernels.
+
+## The model and data
+- **Data:** [KuaiRand-1K](https://huggingface.co/datasets/RuihaoZhang/KuaiRand-1k). It holds 11.7M interactions from a
+  short-video feed, split by time into 9.37M train, 1.17M valid and 1.17M test.
+- **Features:**
+  - 26 user fields;
+  - 7 item fields (video, author, music and others, up to 4.4M ids);
+  - a multi-hot `tag` field (5 slots);
+  - hour of day.
+  That makes 35 categorical fields, 39 id slots and 8.4M embedding rows.
+- **Tasks:** 3, all binary: `is_click`, `long_view`, `is_like`.
+- **Model:** MMoE with 8 experts.
+  - Bottom MLP 512-256, experts 256-128, one 64-unit tower per task.
+  - Embedding dim 12.
+  - **408 MB fp32** (403 MB embeddings, 1.2M dense params).
+
+The same code also trains [Criteo_x1](https://huggingface.co/datasets/reczoo/Criteo_x1) (single task, 26 fields,
+2.1M ids) via `data/prep_csv.py`; results are below.
+
+## 1. Launch
+- **Instance:** `trn2.3xlarge`, which has 1 Trainium2 device with 4 NeuronCores at the default LNC=2.
+- **AMI:** *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0*, multi-framework. The JAX-only 2.34 DLAMI also works.
+- **Disk:** 100 GB is plenty for KuaiRand; Criteo needs about 60 GB more.
+
+## 2. Run (one command)
+```bash
+git clone https://github.com/jimburtoft/NeuronStuff.git && cd NeuronStuff/keras-mmoe-recsys-trainium
+./run_kuairand.sh
+```
+This does four things:
+1. activates `/opt/aws_neuronx_venv_jax_0_11_2`;
+2. installs Keras 3, optax, pandas and pyarrow;
+3. downloads and prepares KuaiRand (about 600 MB of CSV, under a minute);
+4. trains one epoch on one NeuronCore, evaluating every 1,000 steps and at the end.
+
+Everything is logged as JSON lines to `runs/kuairand_1core/log.jsonl`.
+
+All four cores, data parallel (global batch 16,384):
+```bash
+./run_kuairand.sh --out runs/kuairand_4core --batch 16384 --dp 4 --emb-lr 0.1 --eval-every 250
+```
+
+Reference run on CPU with identical math, useful as an accuracy baseline on any machine:
+```bash
+python recsys/train.py --data ~/data/kuairand1k --out runs/cpu --batch 4096 --emb-dim 12 --pad-id 0 --epochs 1 --platform cpu
+```
+
+## What to expect (measured on trn2.3xlarge, SDK 2.34, 2026-12-16)
+Each row is one epoch. AUC is on the full validation split, compared against the same code on CPU with the same seed
+and data order.
+
+| Run | NeuronCores | `is_click` AUC | `long_view` AUC | `is_like` AUC | Train throughput |
+|---|---|---|---|---|---|
+| KuaiRand MMoE, batch 4,096 | 1 | 0.7339 (CPU 0.7340) | 0.7564 (CPU 0.7564) | 0.9173 (CPU 0.9170) | 23.3 ms/step, **176k samples/s** |
+| KuaiRand MMoE, batch 16,384 | 4 | 0.7326 (CPU 0.7323) | 0.7553 (CPU 0.7549) | 0.9104 (CPU 0.9112) | 27.4 ms/step, **598k samples/s** |
+
+| Run | NeuronCores | AUC (Trainium / CPU) | Train throughput |
+|---|---|---|---|
+| Criteo_x1, emb 16 (138 MB), batch 4,096 | 1 | 0.79370 / 0.79375 | 15.0 ms/step, **273k samples/s** |
+| Criteo_x1, emb 16, batch 16,384 | 4 | 0.79031 / 0.79028 | 18.7 ms/step, **874k samples/s** |
+| Criteo_x1, emb 32 (275 MB), batch 4,096 | 1 | 0.79559 / 0.79552 | 18.9 ms/step, 217k samples/s |
+
+Criteo AUC is measured on the first 1M validation rows.
+
+- **Throughput** is steady state: the median of the logged training intervals. Use the `samples_per_s` field of the
+  `train` events. The `done` event's whole-run average also counts the one-time graph compilation and the evaluation
+  passes.
+- **Correctness:** 4-core data parallel matches 1 core. On the same global batch the loss agrees to 1.5e-5 on device.
+- **Compiled graphs** are cached per process. A restart compiles again.
+
+## How it works (and why it is built this way)
+The first version kept each Keras `Embedding` table and trained it with Adam, as a TensorFlow model usually does. That
+spent **92 % of every step** updating embedding tables: 128 of 139 ms on a 297 MB model. Two things on Trainium cause
+this:
+- the backward of an embedding lookup is a scatter-add with many repeated ids, which is about 12x slower than the same
+  scatter with unique ids;
+- a dense optimizer touches every row of every table, every step.
+
+`recsys/train.py` therefore owns the embeddings and does three things differently:
+1. **One fused table.** Every field's rows live in one `[total_rows, dim]` table, addressed by global ids, so each step
+   has one lookup and one update instead of one per field.
+2. **Deduplicate on the host.** For each batch, the input pipeline runs `np.unique` over the ids and builds a sort
+   permutation and segment bounds. This runs in background threads and overlaps the device step. On the device,
+   per-row gradients are reduced with a sorted cumulative sum and two gathers, then applied with a *unique-index*
+   scatter. This cut the embedding backward from 50 ms to 8.7 ms on 221k lookups.
+3. **Row-wise Adagrad** for the embeddings, updating only the rows in the batch, the way production recommenders train
+   sparse tables. Adam is used for the dense tower.
+
+Data parallelism uses `jax.shard_map`:
+- the tables, optimizer state and tower are replicated on every core;
+- each core takes a slice of the batch;
+- the dense gradients and the reduced embedding-row gradients are `psum`'d;
+- every core applies the identical update.
+
+Weights plus Adagrad state must fit in one core's HBM: about 20 GB, roughly 2.5B fp32 embedding parameters. Larger
+tables need row sharding, which is not included.
+
+`recsys/model.py` (`Tower`) is everything after the embedding lookup: pooling, bottom MLP, experts, gates and towers.
+It is plain Keras 3 with `keras.ops`, so the same class runs on the JAX, TensorFlow and torch backends.
+
+## Moving your own Keras / TensorFlow recommender
+### Step 1: check the model on any CPU machine
+`tools/check_model.py` does the following on any CPU machine, with no Trainium needed:
+1. imports your model;
+2. lowers a full training step (forward, backward and Adam) to StableHLO;
+3. scans the graph for operations Trainium rejects;
+4. compiles it for trn2 with `neuronx-cc` if you pass `--compile`.
+
+For each problem it prints the fix. Copy `tools/example_factory.py`, point `build_model()` and `sample_batch()` at your
+model, then:
+```bash
+pip install "jax[cpu]==0.11.2" keras optax neuronx-cc==2.29.* --extra-index-url https://pip.repos.neuron.amazonaws.com
+KERAS_BACKEND=jax python tools/check_model.py --factory my_factory.py --compile
+# TF-only model: same, under a TensorFlow venv with jax[cpu] installed alongside
+python tools/check_model.py --tf --factory my_factory.py --compile
+```
+
+The example factory is a typical as-written model. On it the checker reports:
+- a `BLOCK` on `ops.top_k` in the MoE router. The compile fails with `NCC_EVRF001` under JAX and with `NCC_EVRF029`
+  (sort) under TensorFlow.
+- a warning for each int64 id input.
+
+On the same model with the fixes applied it reports 0 blockers and the compile passes.
+
+### Step 2: the usual changes
+| In your TF stack | On Trainium |
+|---|---|
+| `tf.keras` (Keras 2) | Port to Keras 3 with `keras.ops`. Layers and models mostly carry over. |
+| `StringLookup`, `Hashing`, feature columns, `tf.lookup` tables | Move them to the input pipeline (`tf.data` or numpy) and feed int32 ids. String and hash ops cannot run on the device. |
+| `RaggedTensor` / `SparseTensor` / `embedding_lookup_sparse` | Pad each field to a fixed number of slots, mark empty slots with a pad id (`--pad-id`), and pool with a weighted sum. Shapes must be static. |
+| `top_k` / `argsort` in MoE routing | Use `recsys/model.py:topk_mask`. It is sort-free and exact (identical to `top_k`, ties broken by lower index). |
+| int64 ids | Use int32. Out-of-range ids must be clipped; the trainer does this per field. |
+| Dense Adam/FTRL on big tables | Use a row-wise optimizer on the touched rows (`train.py`). |
+| `tf.distribute` | Use `--dp N` (`shard_map` + `psum`). |
+| SavedModel | Use `--save`, which writes the fused table, Adagrad state and tower weights as `.npz`. |
+
+### Step 3: write a data adapter
+Write an adapter that emits `<split>_cat.npy` (int32), `<split>_dense.npy` (float32), `<split>_label.npy` (float32,
+one column per task) and `spec.json`. `data/prep_kuairand.py` is a worked example. It joins the user, item and
+interaction tables, builds a multi-hot field, splits by time and sets up 3 tasks. `data/prep_csv.py` handles a flat
+CSV.
+
+### Step 4: port the layers
+Move your layers that come after the embedding into `Tower`, or pass `--cfg` to resize it. For example:
+`--cfg '{"bottom":[1024,512],"n_experts":16,"expert":[512,256],"tower":[128]}'`. Use `--moe topk` for sparse expert
+routing.
+
+## Gotchas found along the way
+- **Do not donate a buffer that receives a scatter-add** (`jax.jit(..., donate_argnums=...)`). On Neuron the result
+  comes back as zeros plus the updates, so the table is silently wiped. `train.py` leaves the table and the optimizer
+  state undonated.
+- **`neuronx-cc` cannot read the HLO proto TensorFlow writes** (64-bit instruction ids). Convert it to StableHLO first;
+  `check_model.py --tf` does this.
+- **JAX 0.11 writes Shardy `sdy.*` sharding attributes** into lowered text, which the `neuronx-cc` command line cannot
+  parse (`NCC_EMOD021`). For single-device graphs they can be dropped; `check_model.py` does this. This does not affect
+  normal training through `jax_neuronx`.
+- **PyTorch Native users:** under `torch.compile(backend="neuron")`, `F.binary_cross_entropy_with_logits` loses accuracy
+  above |logit| of about 50 and returns `inf` above 100. Use `x.clamp_min(0) - x*y + log1p(exp(-|x|))`. The JAX path
+  in this walkthrough uses optax's stable BCE and is not affected.
+- **The `jax` DLAMI venv has no `pyarrow`;** `requirements.txt` installs it (`prep_csv.py` needs it).
+
+## Files
+| File | What it is |
+|---|---|
+| `run_kuairand.sh` | One-shot: install, download, prepare, train, evaluate |
+| `recsys/model.py` | Spec-driven Keras 3 `Tower` (any number of fields, slots and tasks; soft MMoE or top-k MoE) and `topk_mask` |
+| `recsys/train.py` | JAX trainer: fused table, host dedup prefetch, row-wise Adagrad + Adam, `--dp` data parallel, AUC/logloss eval, `--platform cpu` reference mode |
+| `data/prep_kuairand.py` | KuaiRand-1K -> arrays + `spec.json` (multi-table join, multi-hot, time split, 3 tasks) |
+| `data/prep_csv.py` | Flat CSV (Criteo layout) -> arrays + `spec.json` |
+| `tools/check_model.py` | Trainium readiness checker for your Keras/TF model (JAX or `--tf` route, optional trn2 compile) |
+| `tools/example_factory.py` | Example input for the checker: a typical as-written model with the usual problems |

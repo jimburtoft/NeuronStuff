@@ -1,0 +1,4 @@
+keras==3.16.0
+optax==0.2.9
+pandas
+pyarrow
