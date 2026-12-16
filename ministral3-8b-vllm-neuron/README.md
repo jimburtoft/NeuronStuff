@@ -1,34 +1,33 @@
-# Running Ministral-3-8B-Instruct-2512 on Trainium2 with vLLM + vllm-neuron (Neuron SDK 2.33)
+# Running Ministral-3-8B-Instruct-2512 on Trainium2 with vLLM + vllm-neuron (Neuron SDK 2.34)
 
 Serve [`mistralai/Ministral-3-8B-Instruct-2512-BF16`](https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512-BF16)
-on one `trn2.3xlarge` with vLLM, on the public **Neuron SDK 2.33 DLAMI**
-(`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0 20261020`). Text and images (Pixtral vision tower), BF16 or
-the FP8 checkpoint, up to 32k context, optional EAGLE-3 speculative decoding. No NxD Inference.
+on one `trn2.3xlarge` with vLLM, on the public **Neuron SDK 2.34 DLAMI**
+(`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`). Text and images (Pixtral vision tower), BF16 or
+the FP8 checkpoint, up to 256k context, optional EAGLE-3 speculative decoding. No NxD Inference.
 
-The DLAMI's stock vllm-neuron (`0.29.0.1.2.0`) has no `Mistral3ForConditionalGeneration`. This guide installs two
-public branches on top of the DLAMI's vLLM environment:
+Ministral 3 support is the upstream **vllm-neuron contrib model**
+[`contrib/models/ministral3`](https://github.com/vllm-project/vllm-neuron/tree/main/contrib/models/ministral3)
+(merged in [vllm-project/vllm-neuron#290](https://github.com/vllm-project/vllm-neuron/pull/290)). It installs on
+top of the DLAMI's stock vllm-neuron `0.32.0.1.3.0` with `pip install -e`, and uses the DLAMI's stock NKI Library.
 
-| Branch | What it is |
-|---|---|
-| [`jimburtoft/vllm-neuron@ministral3-trn2-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/ministral3-trn2-0.29) | vllm-neuron 0.29.0.1.2.0 plus Ministral 3 on the plugin's Llama code: YaRN RoPE, Llama-4 query scaling past 16k on the fused decode kernel, the Pixtral vision tower, the static-FP8 checkpoint, packed prefill, real-peak KV admission, and an EAGLE-3 draft converter |
-| [`jimburtoft/nki-library@ministral3/unified-2.33`](https://github.com/jimburtoft/nki-library/tree/ministral3/unified-2.33) | the SDK 2.33 NKI Library plus faster decode-attention kernels: batched block-KV decode, a single-token QKV layout, the per-token query scale for long context, and an unpacked-FP8 K load. It overlays the DLAMI's nkilib through `PYTHONPATH` |
-
-**The model README on the branch has the details:** every serving recipe, setting, accuracy check and benchmark:
-**[vllm_neuron/model/ministral3/README.md](https://github.com/jimburtoft/vllm-neuron/blob/ministral3-trn2-0.29/vllm_neuron/model/ministral3/README.md)**.
+**The contrib README has the details** (every setting, the accuracy checks, long context, images, FP8 conversion):
+**[contrib/models/ministral3/README.md](https://github.com/vllm-project/vllm-neuron/blob/main/contrib/models/ministral3/README.md)**.
 This page covers the instance, the install and one end-to-end run. Every command below was run as written on a
-fresh `trn2.3xlarge` on 2026-11-24.
+fresh `trn2.3xlarge` on 2026-12-16.
 
 Measured on one Trainium2 device (TP=4) with the step-4 server (BF16 weights, packed FP8 KV cache, 2k context):
 
 | Workload | Result (one device) |
 |---|---:|
-| One request, 1,024 in / 1,024 out | **109** output tok/s, time to first token **126 ms**, 9.0 ms per token |
-| 64 concurrent, 1,024 in / 1,024 out | **2,583** output tok/s (TPOT 21.0 ms) |
-| One request with EAGLE-3 (step 6), GSM8K prompts, 256 out | **196** output tok/s, **4.6 ms** per token (2.66 tokens per step) |
-| GSM8K, 1,319 questions, zero-shot CoT, greedy | 88.9 % (BF16 + packed FP8 KV) |
+| One request, 1,024 in / 1,024 out | **105** output tok/s, time to first token **61 ms**, 9.5 ms per token |
+| 64 concurrent, 1,024 in / 1,024 out | **2,882** output tok/s (TPOT 20.5 ms) |
+| One request with EAGLE-3 (step 6), GSM8K prompts, 256 out | **221** output tok/s, **4.3 ms** per token (2.65 tokens per step) |
+| GSM8K, 1,319 questions, zero-shot CoT, greedy | 89.4 % (BF16 + packed FP8 KV) |
 
-Higher-throughput layouts reach 5,151 output tok/s (TP=2 x DP=2, 128 / 128) and 4,415 (FP8 checkpoint, packed FP8
-KV, 1,024 / 1,024); see the model README.
+TP=2 x DP=2 reaches 3,574 output tok/s (1,024 / 1,024, concurrency 128); see the contrib README.
+
+Older guide: the SDK 2.33 version (fork branches of vllm-neuron 0.29 and the NKI Library) is at
+[revision c47a0b1](https://github.com/jimburtoft/NeuronStuff/tree/c47a0b1/ministral3-8b-vllm-neuron).
 
 ---
 
@@ -37,8 +36,8 @@ KV, 1,024 / 1,024); see the model README.
 | Setting | Value |
 |---|---|
 | Instance type | `trn2.3xlarge` (1 Trainium2 device, 4 logical NeuronCores at LNC=2) |
-| AMI name | **`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0 20261020`** |
-| Neuron SDK | **2.33** |
+| AMI name | **`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`** |
+| Neuron SDK | **2.34** |
 | Disk | **300 GB gp3** minimum |
 
 `trn2` instances need a **Capacity Block**.
@@ -47,17 +46,17 @@ AMI IDs:
 
 | Region | AMI ID |
 |---|---|
-| us-east-1 (N. Virginia) | `ami-091af6c736073d840` |
-| us-east-2 (Ohio) | `ami-02eaa082292ed0cf9` |
-| us-west-2 (Oregon) | `ami-0188c2226a35a50e8` |
-| sa-east-1 (São Paulo) | `ami-017da676c0eb9337d` |
-| ap-southeast-4 (Melbourne) | `ami-042081cf4060ec468` |
+| us-east-1 (N. Virginia) | `ami-0eb873e0a67ff2520` |
+| us-east-2 (Ohio) | `ami-0b114be441c84875d` |
+| sa-east-1 (São Paulo) | `ami-0d7c0026cc97e9528` |
+| ap-southeast-4 (Melbourne) | `ami-0574f84ec46def748` |
+| ap-south-2 (Hyderabad) | `ami-03bcc406cad04e648` |
 
 Any other region:
 
 ```bash
 aws ec2 describe-images --owners amazon --region <REGION> \
-  --filters "Name=name,Values=Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.0 20261020" \
+  --filters "Name=name,Values=Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203" \
   --query 'Images[*].[ImageId,Name]' --output table
 ```
 
@@ -79,46 +78,35 @@ free -g                            # confirm ~63 GB swap
 ## 2. Get the code and set up the environment
 
 ```bash
-source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_29_0_1_2_0/bin/activate
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
 cd ~
-git clone -b ministral3-trn2-0.29 https://github.com/jimburtoft/vllm-neuron.git
-git clone -b ministral3/unified-2.33 https://github.com/jimburtoft/nki-library.git
-cd ~/vllm-neuron
-source examples/vllm_neuron/models/ministral3/setup_optimized.sh ~/nki-library
+git clone https://github.com/vllm-project/vllm-neuron.git
+cd ~/vllm-neuron && git checkout 31403d8     # main with the Ministral 3 contrib (or any later main)
+pip install -e contrib/models/ministral3
 ```
 
-`setup_optimized.sh` puts both checkouts first on `PYTHONPATH` (nothing is pip-installed, so the DLAMI's pinned
-torch, vllm, transformers and nki stay as they are) and sets:
-
-| Variable | Why |
-|---|---|
-| `VLLM_NEURON_FUSE_DECODE_NORMS=1` | Runs both RMSNorms inside the decode attention and MLP kernels (decode -8 %). |
-| `VLLM_NEURON_SWA_REAL_ADMISSION=1` | Admits requests by their real KV size instead of `--max-model-len`. |
-| `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.6` | KV cache share of free HBM (DLAMI default 0.30). |
-| `NKI_TRACE_CACHE_URL`, `NKI_COMPILE_CACHE_URL`, `VLLM_CACHE_ROOT` | Per-nkilib-revision caches under `~/.cache/ministral3/<rev>`; the NKI trace cache does not hash nkilib source. |
-
-It ends by printing the nkilib path. Check that the plugin sees the model:
+The contrib folder only registers the model: `pip install -e` adds no dependencies, so the DLAMI's pinned torch,
+vllm, vllm-neuron, transformers and nki stay as they are. The entry point registers Ministral 3 in the API server,
+the engine core and every Neuron worker. Check that the plugin sees it:
 
 ```bash
 python -c "
-from vllm_neuron.model.registry import get_models
-print('Ministral 3 plugin:', 'Mistral3ForConditionalGeneration' in dict(get_models()))" 2>/dev/null
+from vllm.plugins import load_general_plugins; load_general_plugins()   # what vllm serve does at start
+from vllm_neuron.model import registry
+print('Ministral 3 plugin:', 'Mistral3ForConditionalGeneration' in dict(registry.get_models()))" 2>/dev/null
 # Ministral 3 plugin: True
 ```
-
-**Source the script in every new shell** before `vllm serve`: the branches only take effect through `PYTHONPATH`.
 
 Versions in the environment (unchanged DLAMI packages):
 
 | Component | Version |
 |---|---|
-| vllm | `0.29.0` |
-| vllm-neuron | `0.29.0.1.2.0` (branch `ministral3-trn2-0.29` @ `f0e1a3a` or later, from `PYTHONPATH`) |
-| nkilib | branch `ministral3/unified-2.33` @ `fe8b59b` (from `PYTHONPATH`) |
+| vllm | `0.32.0` |
+| vllm-neuron | `0.32.0.1.3.0` + `contrib/models/ministral3` from main @ `31403d8` |
 | transformers | `5.17.0` |
-| mistral_common | `1.12.0` |
-| nki | `0.7.0` |
-| neuronx-cc | `2.28.7631.0` |
+| mistral_common | `1.13.1` |
+| nki | `0.8.0` |
+| neuronx-cc | `2.29.16866.0` |
 
 ---
 
@@ -139,6 +127,7 @@ hf download mistralai/Ministral-3-8B-Instruct-2512-BF16 --exclude consolidated.s
 BF16 weights with the packed FP8 KV cache (FP8 KV keeps BF16 accuracy here and halves KV memory and traffic):
 
 ```bash
+export NEURON_LOGICAL_NC_CONFIG=2    # 4 logical cores (vllm-neuron 0.32 defaults to LNC=1)
 export NEURON_SKIP_EFA_AFFINITY=1    # REQUIRED on trn2.3xlarge (no EFA device)
 export UNSAFE_FP8FNCAST=1            # REQUIRED for the packed FP8 KV cache
 
@@ -153,8 +142,8 @@ vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --tensor-parallel-size 4 
      "on_device_sampling_config": {"max_top_k": 32}}}'
 ```
 
-**The first start compiles the model graphs**, which took **19 minutes** on a trn2.3xlarge. Run it in `tmux` or
-`screen`. Later starts reuse the compile cache. The server is ready when the log shows
+**The first start compiles the model graphs**, which took **29 minutes** on a trn2.3xlarge. Run it in
+`tmux` or `screen`. Later starts reuse the compile cache. The server is ready when the log shows
 `Application startup complete`.
 
 ```bash
@@ -168,20 +157,22 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 "content": "The capital of France is **Paris**."
 ```
 
-SDK 2.33 notes for this command:
+Notes for this command:
 
 | Setting | Why |
 |---|---|
+| `NEURON_LOGICAL_NC_CONFIG=2` | vllm-neuron 0.32 defaults to LNC=1 (8 cores); this guide's settings are for 4 cores at LNC=2. |
 | `--tokenizer-mode mistral` | The repository has no Jinja chat template for the Hugging Face tokenizer; the tekken tokenizer gives the same chat token ids as transformers' `apply_chat_template`. |
-| `--language-model-only` | Text decoder only. For images, see "Images" in the model README. |
+| `--language-model-only` | Text decoder only. For images, see "Serve (text + images)" in the contrib README. |
 | `NEURON_SKIP_EFA_AFFINITY=1` | A trn2.3xlarge has no EFA device; without it the engine fails at start with `No EFA device found`. |
 | `--kv-cache-dtype fp8_e4m3` + `"fp8_packed_kv": true` | The packed FP8 layout is the fastest KV layout from 1k contexts up. GSM8K stays at the BF16 level. Without `fp8_packed_kv` (unpacked FP8 KV), segmented prefill is off and `--max-num-batched-tokens` must be at least `--max-model-len`. |
-| `decode_context_length_buckets` | Must stay below `--max-model-len`. On this release the buckets switch the engine to Model Runner V1 (the log says so), which is expected. |
-| `"max_top_k": 32` | Sampling supports `top_k` <= 32; 3 % faster than the default 256 with the 131k vocabulary. |
+| `decode_context_length_buckets` | Must stay below `--max-model-len`. |
+| `"max_top_k": 32` | Sampling supports `top_k` <= 32; faster than the default 256 with the 131k vocabulary. |
 
-Other recipes (10k context with 128 concurrent requests, TP=2 x DP=2 for short prompts, 32k context, images,
-the FP8 checkpoint) are in the
-[model README](https://github.com/jimburtoft/vllm-neuron/blob/ministral3-trn2-0.29/vllm_neuron/model/ministral3/README.md).
+`--config-format` can stay at `auto`: for this repository the contrib resolves it to the HF `config.json`.
+
+Other recipes (TP=2 x DP=2, 32k+ context, images, the FP8 checkpoint) are in the
+[contrib README](https://github.com/vllm-project/vllm-neuron/blob/main/contrib/models/ministral3/README.md).
 
 ---
 
@@ -203,13 +194,13 @@ vllm bench serve --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --tokenizer
 Output on the run above:
 
 ```
-GSM8K run n=1319 acc=0.8893
-Output token throughput (tok/s):         2583.05
-Median TTFT (ms):                        3896.95
-Median TPOT (ms):                        20.98
+GSM8K run n=1319 acc=0.8939
+Output token throughput (tok/s):         2882.45
+Median TTFT (ms):                        1758.47
+Median TPOT (ms):                        20.50
 ```
 
-With `--num-prompts 4 --max-concurrency 1`: 109.5 tok/s, TTFT 126 ms, TPOT 9.0 ms.
+With `--num-prompts 4 --max-concurrency 1`: 104.9 tok/s, TTFT 61 ms, TPOT 9.5 ms.
 
 ---
 
@@ -217,40 +208,28 @@ With `--num-prompts 4 --max-concurrency 1`: 109.5 tok/s, TTFT 126 ms, TPOT 9.0 m
 
 A public EAGLE-3 draft head for this model,
 [`flaitenberger/economize-eagle3-Ministral-3-8B-Instruct-2512`](https://huggingface.co/flaitenberger/economize-eagle3-Ministral-3-8B-Instruct-2512)
-(Apache-2.0), is published in the economize format. Convert it once to the vLLM EAGLE-3 layout. The plugin's draft
-loader reads the token embedding from the draft folder, so the converter copies it from the target:
+(Apache-2.0), is published in the economize format. Convert it once to the vLLM EAGLE-3 layout with
+[`convert_economize_eagle3.py`](./convert_economize_eagle3.py). The plugin's draft loader reads the token embedding
+from the draft folder, so the converter copies it from the target:
 
 ```bash
 hf download flaitenberger/economize-eagle3-Ministral-3-8B-Instruct-2512 --local-dir ~/economize-draft
 BF16_DIR=$(hf download mistralai/Ministral-3-8B-Instruct-2512-BF16 --exclude consolidated.safetensors --quiet)
-python ~/vllm-neuron/vllm_neuron/model/ministral3/convert_economize_eagle3.py ~/economize-draft \
-  $BF16_DIR/config.json ~/m3-eagle3 $BF16_DIR
+python convert_economize_eagle3.py ~/economize-draft $BF16_DIR/config.json ~/m3-eagle3 $BF16_DIR
 # aux [2, 17, 31] heads 32 8 128 draft_vocab 32768 tensors 16
 
 vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --tensor-parallel-size 4 \
   --tokenizer-mode mistral --language-model-only \
   --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 8 --no-enable-prefix-caching \
-  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [2048], "num_seqs_buckets": [1, 4, 8],
+  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 512, 2048], "num_seqs_buckets": [1, 2, 4, 8],
      "decode_context_length_buckets": [1024], "on_device_sampling_config": {"all_greedy": "true"}}}' \
   --speculative-config '{"method": "eagle3", "model": "/home/ubuntu/m3-eagle3", "num_speculative_tokens": 3}'
 ```
 
-The first start compiled in 14 minutes. One request on 32 GSM8K prompts (256 output tokens, greedy) on this run:
-**196 output tok/s, 4.6 ms per token, 2.66 tokens per step**.
-
-Output tok/s relative to the same server without the draft (TP=4, BF16, 256 output tokens, greedy; model README):
-
-| Prompts | Concurrency 1 | 4 | 8 |
-|---|---|---|---|
-| GSM8K | 1.89x | 1.48x | 1.31x |
-| Code | 1.71x | 1.32x | 1.14x |
-| Chat (UltraChat) | 1.40x | 1.09x | 0.94x |
-
-With the **FP8 checkpoint plus packed FP8 KV** the draft stacks on the faster target: 195 / 523 / 728 tok/s on GSM8K
-at concurrency 1 / 4 / 8 (FP8 alone: 125 / 316 / 473). See the model README for the FP8 conversion and settings.
-
-GSM8K is unchanged by the draft (89.1-90.0 % across configurations). Speculation helps latency at low concurrency;
-keep `--max-num-seqs` at 8 or less, and serve without it for maximum throughput.
+The first start compiled in 18 minutes. One request on 32 GSM8K prompts (256 output tokens, greedy)
+on this run: **221 output tok/s, 4.3 ms per token, 2.65 tokens per step**. GSM8K with the draft:
+89.8 % (contrib README). Speculation helps latency at low concurrency; keep `--max-num-seqs` at 8 or less, and serve
+without it for maximum throughput.
 
 ---
 
@@ -258,21 +237,18 @@ keep `--max-num-seqs` at 8 or less, and serve without it for maximum throughput.
 
 | Symptom | Fix |
 |---|---|
-| `Model architectures ['PixtralForConditionalGeneration'] failed to be inspected` / `cannot import name 'PixtralRotaryEmbedding'` | The branch is older than `f0e1a3a` (it then needs `--config-format hf --load-format safetensors`), or `--config-format mistral` was passed: pull the branch, or drop the flag. |
-| Engine start rejects the `Mistral3ForConditionalGeneration` architecture, or the plugin check in step 2 prints `False` | The branches are not on `PYTHONPATH`: `source examples/vllm_neuron/models/ministral3/setup_optimized.sh ~/nki-library` in this shell (step 2). |
+| Engine start rejects the `Mistral3ForConditionalGeneration` architecture, or the plugin check in step 2 prints `False` | `pip install -e contrib/models/ministral3` in this venv (step 2). |
 | `ChatTemplateResolutionError` | Add `--tokenizer-mode mistral`. |
 | `No EFA device found at /sys/bus/pci/devices/...` | `export NEURON_SKIP_EFA_AFFINITY=1`. |
+| `Mismatch detected between Runtime configuration and NEFF`, or the TP=4 recipe fails to fit | `export NEURON_LOGICAL_NC_CONFIG=2` before `vllm serve`, and clear the compile cache if the first start ran without it. |
 | `decode_context_length_buckets[...] must be strictly less than max_model_len` | Drop `--max-model-len` from the bucket list. |
 | `Chunked prefill ... requires segmented prefill ... cannot read a non-packed FP8` | Unpacked FP8 KV: add `"fp8_packed_kv": true`, or set `--max-num-batched-tokens` >= `--max-model-len`. |
-| `Model warmup failed ... Allocation Failure` | `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` too high for the layout; lower it (the model README lists the caps that passed). |
 | Compiler error with `Killed` / `F137` | Add swap (step 1). |
-| Engine start is very slow the first time | Expected: the cold compile. Later starts use the caches under `~/.cache/ministral3/`. |
+| Engine start is very slow the first time | Expected: the cold compile. Later starts use the compile cache. |
 
 ## References
 
 - Model: <https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512-BF16> (FP8: <https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512>)
-- vllm-neuron branch: <https://github.com/jimburtoft/vllm-neuron/tree/ministral3-trn2-0.29>
-- NKI Library branch: <https://github.com/jimburtoft/nki-library/tree/ministral3/unified-2.33>
-- Model README (settings, accuracy, performance, images, FP8, long context): <https://github.com/jimburtoft/vllm-neuron/blob/ministral3-trn2-0.29/vllm_neuron/model/ministral3/README.md>
+- Contrib model (code, settings, accuracy, images, FP8, long context): <https://github.com/vllm-project/vllm-neuron/tree/main/contrib/models/ministral3>
 - EAGLE-3 draft: <https://huggingface.co/flaitenberger/economize-eagle3-Ministral-3-8B-Instruct-2512>
 - vLLM Neuron documentation: <https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/>
