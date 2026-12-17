@@ -18,27 +18,27 @@ time in 80 ms frames: there is no turn detection and no ASR -> LLM -> TTS cascad
 **PersonaPlex, throughput layout** (TP4 over the device's 4 NeuronCores, FP8 KV cache, 1500-frame attention window as
 in the PersonaPlex reference; voice + persona prompt per session):
 
-| Concurrent sessions | Every frame on time | Per-frame response latency, p50 / p99 (steady state) |
+| Concurrent sessions | Every frame on time | Per-frame response latency, p50 / p99 |
 |---|---|---|
-| 80 | yes | ~210 / ~300 ms |
-| **84** | **yes** | **~165 / ~550 ms** *(+80 ms audio latency, see below)* |
-| 88 | no (falls behind) | — |
+| **72** | **yes** | **~150 / ~250 ms** *(+80 ms audio latency, see below)* |
+| 80 | no (falls behind) | — |
 
-**~84 real-time sessions per device** is the reproducible ceiling on the public SDK 2.34 DLAMI with the default
-configuration (`scripts/serve_public.sh`, which enables the fused + LNC2-split depth transformer; see below). For
-10-minute conversations the sustained ceiling is similar. Set the admission limit to your operating point with
-`MOSHI_MAX_SESSIONS`; sessions beyond it are rejected cleanly, and admitting more than the real-time capacity degrades
-*every* session.
+**~72 real-time sessions per device** is the reproducible ceiling on the public SDK 2.34 DLAMI with the default
+configuration (`scripts/serve_public.sh`: the fused + LNC2-split depth transformer and per-physical-core TP-worker
+pinning; see below). Some instances reach 80-84 depending on host-CPU state. For 10-minute conversations the sustained
+ceiling is similar. Set the admission limit with `MOSHI_MAX_SESSIONS`; sessions beyond it are rejected cleanly, and
+admitting more than the real-time capacity degrades *every* session.
 
-> **Per-instance variance.** The real-time ceiling is set by the per-frame **host** cycle (orchestrator + engine core +
-> API), not by the device. The device LM step is a steady ~53 ms; the ~27 ms host budget per 80 ms frame is sensitive to
-> the instance's CPU-frequency state, so the exact ceiling varies a few sessions between instances and the first wave
-> after a restart is a warm-up transient. Measure on your own instance and set `MOSHI_MAX_SESSIONS` to the clean point.
+> **TP-worker pinning is required for real time (default on).** The ceiling is set by the per-frame **host** cycle
+> (orchestrator + engine core + 4 TP workers + API), not by the device (steady LM step ~53 ms). On trn2.3xlarge
+> (6 physical cores / 12 vCPUs) the 4 TP workers must each get their own physical core; sharing one set makes them
+> contend and the host cycle stalls (p50 ~150 ms pinned vs >1 s shared at the same session count, plus a warm-up run).
+> `serve_public.sh` sets `MOSHI_PIN_PERCORE=1` (worker k -> core {2,3,4,5} + its SMT sibling). Set it to 0 for the old
+> shared set. The exact ceiling still varies a few sessions by instance CPU state -- measure on your own instance.
 
 > **Depth-transformer core split (default on).** `serve_public.sh` sets `MOSHI_DEP_FUSED_SPLIT=1`: the fused depth
 > transformer is split across the two physical NeuronCores of each LNC=2 logical core. It takes ~1 ms off the device LM
-> step (54 -> 53 ms), which lifts the real-time ceiling by roughly one bucket (~72 -> ~84 on a fresh instance). The output
-> is bitwise-identical to the unsplit kernel. Set `MOSHI_DEP_FUSED_SPLIT=0` to disable.
+> step (54 -> 53 ms). The output is bitwise-identical to the unsplit kernel. Set `MOSHI_DEP_FUSED_SPLIT=0` to disable.
 
 > **Trn3.** The same code runs unchanged on a Trainium3 device (one trn3 device = TP4 at LNC=2). The LM step is ~1.5x
 > faster than on trn2 (bucket 96: ~35 vs ~54 ms, the step is KV-read/HBM-bandwidth bound), and the device handles 128+
@@ -107,7 +107,7 @@ bash scripts/serve_public.sh moshi          # starts the server (record config, 
 Then drive it with the bundled load client, or your own OpenAI-Realtime WebSocket client:
 
 ```bash
-bash scripts/serve_public.sh moshi 84        # same, plus 84 concurrent 4-min sessions from the bundled client
+bash scripts/serve_public.sh moshi 72        # same, plus 72 concurrent 4-min sessions from the bundled client
 python scripts/rel_analyze.py ~/runs/moshi   # per-window delivery / latency summary
 ```
 
@@ -131,8 +131,9 @@ Library over a block-paged ring KV cache; everything else is PyTorch compiled by
 |---|---|---|
 | `NEURON_LOGICAL_NC_CONFIG=2` | — | LNC=2 (4 logical cores). The public vllm-neuron defaults to LNC=1, which does not fit this model. |
 | `MOSHI_KV_SLOTS=1536` | — | KV ring size. The internal default (3072) does not fit at B=96+. |
-| `MOSHI_MAX_SESSIONS` | = row count | admission limit; set to your real-time capacity (e.g. 84). |
+| `MOSHI_MAX_SESSIONS` | = row count | admission limit; set to your real-time capacity (e.g. 72). |
 | `MOSHI_DEFER_DEC=1` | on | deferred Mimi decode (+80 ms audio latency, +sessions). |
 | `MOSHI_DEP_FUSED_SPLIT=1` | on | split the fused depth transformer across the LNC=2 core pair (~1 ms off the LM step, bitwise-equal). |
+| `MOSHI_PIN_PERCORE=1` | on | pin each TP worker to its own physical core (required for real time on trn2.3xlarge). |
 | `NKILIB_VA_BATCH=1` | on | the vendored attention-kernel change. |
 | `B` / `BUCKETS` | 96 / 96,100,104 | compiled batch size and buckets (admission is capped by `MOSHI_MAX_SESSIONS`). |
