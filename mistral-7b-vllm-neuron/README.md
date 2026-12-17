@@ -180,7 +180,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | `NEURON_LOGICAL_NC_CONFIG=2` | vllm-neuron 0.32 runs at LNC=1 unless told otherwise. At LNC=1 this server fails at load (`Allocation Failure` warming decode at 10,240 tokens) and is slower. |
 | `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.6` | The default is 0.30 of the free HBM. 0.6 is the largest value that ran every graph and shape without a run-time allocation failure; higher values passed warmup but failed later. |
 | `VLLM_NEURON_SWA_REAL_ADMISSION=1` | Without it the scheduler charges every request the full `--max-model-len`, so at 10k only about 42 requests run at once. With it, admission sums each request's real KV need, and all 128 run. (The name comes from the sliding-window models the feature was first written for; dense models use it unchanged.) |
-| `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8` | Short prompts share one prefill step. It applies to whole, fresh prompts up to 2,048 tokens in total; longer prompts and chunks run alone as before. It turns itself off under speculative decoding, LoRA, structured outputs, or data parallelism. **Greedy outputs are not guaranteed to match an unpacked server token for token:** with `--max-num-batched-tokens` below `--max-model-len` (as here), a packed step runs the full-prefill graph and an unpacked step the segmented one, and the two can round differently. GSM8K is unchanged (see Results). If you need exactly reproducible greedy output, leave this variable unset; throughput drops, by less than the gap between the "Real-peak admission only" and "All four" columns in Results (that column also leaves out the two decode options): at most 39 % at 128 / 128 and 19 % at 1,024 / 1,024. |
+| `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8` | Short prompts share one prefill step. It applies to whole, fresh prompts up to 2,048 tokens in total; longer prompts and chunks run alone as before. It turns itself off under speculative decoding, LoRA, structured outputs, or data parallelism. **Greedy output depends on load more than it does without packing.** Repeated one at a time, the server gives the same tokens every time. Under load, the same prompt can run alone or packed with others, in a different token bucket, and near-ties then break differently: 200 chat prompts sent twice at 64 concurrent gave identical output for 119/200 with packing and 193/200 without. Accuracy is the same either way (see [Greedy output and accuracy](#greedy-output-and-accuracy)). No setting makes greedy output independent of load (decode batching changes it too); leaving this variable unset reduces the effect. |
 | `MISTRAL_FUSE_DECODE_NORMS=1` | Decode runs both RMSNorms inside the attention and MLP kernels. 3-8 % faster decode, same weights. |
 | `MISTRAL_FP8_MLP=1` | MLP weights (about 80 % of the weight bytes) in FP8, one scale per output channel, quantized at load from the BF16 checkpoint. 13-20 % faster decode. Costs about 1-2 GSM8K points (see Results); check it on your task. |
 | `decode_context_length_buckets` | Must not include `--max-model-len` (the server rejects it). Without the buckets every decode step reads the whole context window. |
@@ -242,6 +242,34 @@ Decode time per output token, one engine (4,096-token context, 1,024-token promp
 | Stock | 59.3 % |
 | All four optimizations (this page's server) | 59.8 % |
 | Fused norms only / FP8 MLP only / both (4k server, contrib PR) | 59.5 % / 59.3 % / 58.5 % (stock 60.6 %) |
+
+### Greedy output and accuracy
+
+Same SDK 2.34 setup, all four optimizations, 200 ShareGPT first turns and 100 GSM8K questions, chat, greedy, 128
+tokens. "Packing off" is the same server without `VLLM_NEURON_MAX_PREFILLS_PER_BATCH`.
+
+| Identical greedy outputs (ShareGPT / GSM8K) | Packing on | Packing off |
+|---|---:|---:|
+| Same prompts, one at a time, run twice | 200/200, 100/100 | 200/200, 100/100 |
+| Same prompts, 64 concurrent, run twice | 119/200, 47/100 | 193/200, 95/100 |
+| One at a time vs 64 concurrent | 76/200, 35/100 | 95/200, 52/100 |
+
+The server is deterministic for one request at a time. Under load, decode batching already changes greedy output
+without packing (the last row). Packing adds a second source: the same prompt runs in a different prefill step
+depending on what else arrives with it, so its first-token logprobs move by a median 0.03 nats. That is the
+size of a bf16 rounding difference, enough to flip a near-tie. Most of it comes from the FP8 MLP prefill kernel, whose tiling follows the step size; with `MISTRAL_FP8_MLP` unset the median shift is 0.003 nats, but packed runs at 64 concurrent still matched each other on only 135/200.
+
+These are tie-breaks, not errors. An fp32 Hugging Face reference scored each run's own tokens (a token fails if
+the reference rates it more than 1 nat below its own top choice):
+
+| Run | Prompts passing | Mean NLL per token |
+|---|---:|---:|
+| Packing on, one at a time | 99.0 % | 0.1695 |
+| Packing on, 64 concurrent | 98.0 % | 0.1701 |
+| Packing off, one at a time | 99.0 % | 0.1711 |
+| Packing off, 64 concurrent | 99.5 % | 0.1699 |
+
+Every pairwise NLL difference is within 0.0015, smaller than its standard error (about 0.002), and no failure-count difference is significant.
 
 Packed prefill and real-peak admission do not change the computed tokens. The accuracy difference comes from the
 FP8 MLP: about 1 point alone, up to 2 points with fused norms.
