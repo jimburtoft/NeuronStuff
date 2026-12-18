@@ -129,6 +129,7 @@ The first start compiles for about an hour; later starts reuse `~/.cache/neuron_
 - **Set the variables in the shell that runs `vllm serve`.** The API server and the engine processes both need `MUSE_GLIMMER_IMPL`. Without it, the package serves its plain-PyTorch reference implementation, validated only at `--max-model-len 2048` and one sequence.
 - **`NEURON_SKIP_EFA_AFFINITY=1`** is required on trn2.3xlarge, which has no EFA device. Without it vllm-neuron 0.32 stops at startup with `No EFA device found`.
 - **Keep the hybrid KV cache manager on** (the vLLM default). With the sliding-window ring, `--disable-hybrid-kv-cache-manager` is 18 % slower.
+- **Packed prefill and reproducibility.** With `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8`, a prompt's prefill runs in a step it shares with other prompts, so its numerics depend on what else is in that step. Greedy output is the same from run to run at a fixed request order, but under concurrent load it can differ between runs: measured with Mistral-7B on the same stack, 119/200 chat prompts gave identical 128-token outputs across two concurrency-64 runs (193/200 with packing off). The differences are bf16-rounding size, and accuracy is unchanged (98-99 % of tokens within 1 nat of an fp32 reference, either way). If you need bit-reproducible greedy output, unset `VLLM_NEURON_MAX_PREFILLS_PER_BATCH`. It costs throughput on short prompts.
 - **KV cap 0.21.** The default (0.30) leaves no device memory for the compiled graphs.
 - **`encoder_neuron_config`** replaces 0.29's `vision_neuron_config`. With `encoder_cache_num_blocks` 8193, the encoder cache holds 8192 merged image tokens, one token per block, which vllm-neuron 0.32 needs for 144-token video frames.
 
@@ -297,6 +298,7 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 - The prompt token ids and the first generated token matched HF on every prompt in every config.
 - Every divergence was a near-tie: HF's top two tokens were within the FP8 noise.
 - FP8 is close to BF16 but not identical, so run a task-level eval on your data before relying on it.
+- With packed prefill on (path A recommended config, path B as well), greedy output under concurrent load is not bit-reproducible between runs; see "Packed prefill and reproducibility" in 5A.
 
 ## Limitations
 
