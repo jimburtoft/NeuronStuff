@@ -112,7 +112,7 @@ Versions in the environment after the install:
 | Component | Version |
 |---|---|
 | vllm | `0.32.0` |
-| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `cba0171` or later) |
+| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `40c649c` or later) |
 | vllm-neuron-contrib-mistral | `0.1.0` (from the branch's `contrib/models/mistral`) |
 | transformers | `5.17.0` |
 | nki | `0.8.0` |
@@ -273,6 +273,53 @@ Every pairwise NLL difference is within 0.0015, smaller than its standard error 
 
 Packed prefill and real-peak admission do not change the computed tokens. The accuracy difference comes from the
 FP8 MLP: about 1 point alone, up to 2 points with fused norms.
+
+## Mistral-Small-3.2-24B (same branch, same contrib model)
+
+The branch also serves `mistralai/Mistral-Small-3.2-24B-Instruct-2506` as a text model. It has the same layer
+type as Mistral-7B (GQA 32 Q / 8 KV heads, head_dim 128, no sliding window); it is bigger (40 layers, hidden 5,120,
+MLP 32,768) and its checkpoint includes a vision encoder. Keep only the text weights, then serve them with the
+same contrib model:
+
+```bash
+hf download mistralai/Mistral-Small-3.2-24B-Instruct-2506 --exclude consolidated.safetensors --local-dir ~/small32
+python derive_text_only.py ~/small32 ~/Mistral-Small-3.2-24B-text     # 44 GB, MistralForCausalLM
+
+export NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.25
+export VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8 MISTRAL_FUSE_DECODE_NORMS=1 MISTRAL_FP8_MLP=1
+vllm serve ~/Mistral-Small-3.2-24B-text --served-model-name Mistral-Small-3.2-24B --tokenizer-mode mistral \
+  --tensor-parallel-size 4 --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 128 --no-enable-prefix-caching \
+  --additional-config '{"neuron_config": {
+     "num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096],
+     "num_seqs_buckets": [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128],
+     "decode_context_length_buckets": [1024, 2048]}}'
+```
+
+- `--tokenizer-mode mistral`: the checkpoint ships only `tekken.json`.
+- `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.25` is the largest KV budget that ran every test without a run-time
+  allocation failure, both stock (BF16 weights take 11 GB per core) and with the four options.
+
+Results on one trn2.3xlarge for a short-request workload: input p50 269 / p99 1,190 tokens, output p50 23 / p99 91
+(random prompts drawn from a log-normal fit, the same requests for every configuration, concurrency doubled until two
+steps gain less than 5 %):
+
+| | Stock | Real-peak admission | + packed prefill | All four |
+|---|---:|---:|---:|---:|
+| Peak output tok/s | 273 | 332 | 438 | **605** (2.2x) |
+| Requests/s at peak | 9.6 | 12.1 | 15.9 | **22.0** |
+| Time per output token, one request | 22.2 ms | 22.2 ms | 22.2 ms | **14.4 ms** |
+| TTFT p50 / p99 at 64 concurrent | 3.1 s / 5.2 s | 345 ms / 4.4 s | 328 ms / 3.1 s | **226 ms / 2.0 s** |
+| GSM8K (1,319, greedy) | 95.9 % | | | 95.2 % |
+
+Packed prefill matters more here than for the long 7B shapes above (+40 % at peak) because the prompts are short
+and the answers tiny, so prefill dominates. An fp32 Hugging Face reference accepted 100 % of 200 greedy answers with
+all four options, both one at a time and at 64 concurrent.
+
+**Needs `40c649c` or later on the branch.** Earlier commits turn off the FP8 decode MLP's column tiling at this
+model's size (8,192 MLP columns per core). That gave wrong logprobs at 32-64 concurrent decodes: the fp32 reference
+rejected 76 % of answers at 64 concurrent. GSM8K (94.8 %) did not show it.
+
+---
 
 ## Optional: EAGLE3 speculative decoding (lower latency at low concurrency)
 
