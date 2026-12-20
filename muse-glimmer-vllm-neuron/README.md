@@ -145,6 +145,30 @@ Measured on trn2.3xlarge with this config (`vllm bench serve`, random dataset, `
 
 The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-0.32-full/contrib/models/muse_glimmer/README.md). Keep `MUSE_GLIMMER_KV_PACKED` off: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size.
 
+### Without the fork: the released vLLM-Neuron 0.32 plugin
+
+To keep the DLAMI's vllm-neuron 0.32.0.1.3.0 unchanged, install only the model package. It is the contrib folder of [vllm-project/vllm-neuron#292](https://github.com/vllm-project/vllm-neuron/pull/292) (branch [`jimburtoft/vllm-neuron@muse-glimmer-optimized-032`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-optimized-032)). It has no scheduler changes, so concurrency is lower:
+
+```bash
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
+git clone -b muse-glimmer-optimized-032 https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-contrib
+pip install --no-deps --no-build-isolation -e ~/vllm-neuron-contrib/contrib/models/muse_glimmer
+```
+
+Serve with the recipe in that folder's [README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-optimized-032/contrib/models/muse_glimmer/README.md). Measured on trn2.3xlarge with that recipe:
+
+| | Released plugin + model package | Path A |
+|---|---|---|
+| 128 / 128 peak output | 796 tok/s (concurrency 64) | 1,900 tok/s |
+| 1024 / 1024 peak output | 994 tok/s (concurrency 64) | 1,928 tok/s |
+| Single request, time per output token | 18.8 ms | 18.3 ms |
+| GSM8K (200, chat, greedy) | 93.5 % | 94.5 % |
+
+The recipe differs from path A in three ways:
+- `--max-num-seqs 64`.
+- `--disable-hybrid-kv-cache-manager`. Without the ring, the hybrid manager costs about 10 % per decode step.
+- `MUSE_GLIMMER_SWA_MODEL_TRIM=3072`. With the hybrid manager off, the runner no longer trims the sliding-window layers' decode block table to the window, so the model does it. This adds 3-5 % throughput, and it has no effect in path A.
+
 ## 5B. Serve (path B, SDK 2.33)
 
 **Recommended config: FP8 MLP weights, FP8 KV cache, 128 concurrent requests.**
@@ -291,6 +315,7 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 | Config | Prompts with all 16 tokens equal to HF |
 |---|---|
 | FP8 MLP + FP8 KV (path A, recommended) | 60/66 |
+| FP8 MLP + FP8 KV (released plugin + model package) | 58/66 |
 | BF16 (path B) | 66/66 |
 | FP8 MLP (path B) | 61-63/66 |
 | FP8 MLP + FP8 KV (path B) | 58-59/66 |
