@@ -1,0 +1,329 @@
+#include <stdint.h>
+#include <string.h>
+/* Host prep for --emb nki --dedup host2 --own-acc --segsum scan, one global batch, single pass where possible.
+   Inputs: fid[n] (fused ids, already clipped, int32), V (table rows), DP shards, UP slots (UP % DP == 0),
+           last[V], slotmap[V] persistent int32 scratch (contents irrelevant), pad_base (first pad row id).
+   Outputs: inv[n] (owner-grouped slot per position), uq[UP] (slot -> table row; pads = pad_base + slot),
+            returns U (distinct ids); *overflow_rows gets the number of ids dropped (group overflow). */
+int64_t prep_fast(const int32_t *fid, int64_t n, int32_t DP, int32_t UP, int32_t *last, int32_t *slotmap,
+                  int32_t pad_base, int32_t *inv, int32_t *uq, int64_t *overflow_rows) {
+    int32_t us = UP / DP;
+    int32_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for (int64_t i = 0; i < n; i++) {                                          /* last writer wins */
+        if (i + 16 < n) __builtin_prefetch(&last[fid[i + 16]], 1, 0);
+        last[fid[i]] = (int32_t)i;
+    }
+    for (int32_t s = 0; s < UP; s++) uq[s] = pad_base + s;
+    int64_t U = 0, ov = 0;
+    for (int64_t i = 0; i < n; i++) {                                         /* first-seen order of reps */
+        if (i + 16 < n) { __builtin_prefetch(&last[fid[i + 16]], 0, 0); __builtin_prefetch(&slotmap[fid[i + 16]], 1, 0); }
+        int32_t id = fid[i];
+        if (last[id] == (int32_t)i) {
+            int32_t c = id % DP;
+            int32_t k = cnt[c]++;
+            int32_t s;
+            if (k < us) { s = c * us + k; uq[s] = id; }
+            else { s = c * us + us - 1; uq[s] = pad_base + s; ov++; }          /* overflow -> group pad slot */
+            slotmap[id] = s;
+            U++;
+        }
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (i + 16 < n) __builtin_prefetch(&slotmap[fid[i + 16]], 0, 0);
+        inv[i] = slotmap[fid[i]];
+    }
+    *overflow_rows = ov;
+    return U;
+}
+
+/* Stable counting sort of positions by key in [0, nkeys): perm[out] = position. */
+void counting_perm(const int32_t *key, int64_t n, int32_t nkeys, int32_t *perm, int32_t *start) {
+    memset(start, 0, sizeof(int32_t) * (size_t)(nkeys + 1));
+    for (int64_t i = 0; i < n; i++) start[key[i] + 1]++;
+    for (int32_t k = 0; k < nkeys; k++) start[k + 1] += start[k];
+    for (int64_t i = 0; i < n; i++) perm[start[key[i]]++] = (int32_t)i;
+}
+
+/* Full per-shard scan plan: perm (stable by slot), cont (1 = same slot as previous sorted position), ends
+   (last sorted index of each slot, n if empty). start[] scratch of nkeys+1. */
+void scan_plan(const int32_t *key, int64_t n, int32_t nkeys, int32_t *perm, float *cont, int32_t *ends,
+               int32_t *start) {
+    counting_perm(key, n, nkeys, perm, start);
+    /* after counting_perm, start[k] = end (exclusive) of key k's run */
+    int32_t prev_end = 0;
+    for (int32_t k = 0; k < nkeys; k++) {
+        int32_t e = start[k];
+        ends[k] = (e > prev_end) ? e - 1 : (int32_t)n;
+        prev_end = e;
+    }
+    for (int64_t j = 0; j < n; j++) cont[j] = 1.0f;
+    prev_end = 0;
+    for (int32_t k = 0; k < nkeys; k++) {
+        int32_t e = start[k];
+        if (e > prev_end) cont[prev_end] = 0.0f;
+        prev_end = e;
+    }
+}
+
+/* Whole production prep in one call: fuse (per-field offset + clip) + pad weights + dedup/own-acc + inverse +
+   per-shard scan plans.  cat[n] int32 raw ids in field-major-per-row order (row-major [B, FT]); lo/hi[FT] per-slot
+   fused range (lo = field offset, hi = offset + vocab - 1); pad_id < 0 disables pad weights.
+   Outputs: fid[n], w[n] (float), inv[n], uq[UP], perm[DP*nl], cont[DP*nl], ends[DP*UP]. start scratch [UP+1]. */
+int64_t prep_all(const int32_t *cat, int64_t B, int32_t FT, const int32_t *lo, const int32_t *hi, int32_t pad_id,
+                 int32_t DP, int32_t UP, int32_t *last, int32_t *slotmap, int32_t pad_base,
+                 int32_t *fid, float *w, int32_t *inv, int32_t *uq, int32_t *perm, float *cont, int32_t *ends,
+                 int32_t *start, int64_t *overflow_rows) {
+    int64_t n = B * (int64_t)FT;
+    for (int64_t b = 0; b < B; b++) {
+        const int32_t *c = cat + b * FT;
+        int32_t *f = fid + b * FT;
+        float *ww = w + b * FT;
+        for (int32_t s = 0; s < FT; s++) {
+            int64_t v = (int64_t)c[s] + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            f[s] = (int32_t)v;
+            ww[s] = (pad_id >= 0 && c[s] == pad_id) ? 0.0f : 1.0f;
+        }
+    }
+    int64_t U = prep_fast(fid, n, DP, UP, last, slotmap, pad_base, inv, uq, overflow_rows);
+    int64_t nl = n / DP;
+    for (int32_t s = 0; s < DP; s++)
+        scan_plan(inv + s * nl, nl, UP, perm + s * nl, cont + s * nl, ends + (int64_t)s * UP, start);
+    return U;
+}
+
+/* prep_all2: as prep_all, but (a) gathers the batch rows itself from the full arrays (cat_all [N_all, FTA] raw ids,
+   only the FT columns in cols[] are used; dense_all [N_all, ND]; label_all [N_all, NT]) by row index ix[B], and
+   (b) dedups in ONE pass with an epoch stamp (stamp[id] != epoch -> new id: assign the owner-group slot).
+   Slot order inside an owner group is first-seen order (any order is valid; it only renames slots).
+   stamp[V] persistent int32 (start zeroed), epoch must increase by 1 per call (per thread). */
+int64_t prep_all2(const int32_t *cat_all, int32_t FTA, const int32_t *cols, const float *dense_all, int32_t ND,
+                  const float *label_all, int32_t NT, const int64_t *ix, int64_t B, int32_t FT,
+                  const int32_t *lo, const int32_t *hi, int32_t pad_id, int32_t DP, int32_t UP,
+                  int32_t *stamp, int32_t epoch, int32_t *slotmap, int32_t pad_base,
+                  int32_t *fid, float *w, float *dense, float *label, int32_t *inv, int32_t *uq,
+                  int32_t *perm, float *cont, int32_t *ends, int32_t *start, int64_t *overflow_rows) {
+    int64_t n = B * (int64_t)FT;
+    int32_t us = UP / DP;
+    int32_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for (int32_t s = 0; s < UP; s++) uq[s] = pad_base + s;
+    int64_t U = 0, ov = 0;
+    const int PD = 6;                                     /* rows of look-ahead for the random stamp/slot reads */
+    for (int64_t b = 0; b < B; b++) {
+        if (b + 2 * PD < B) __builtin_prefetch(cat_all + ix[b + 2 * PD] * FTA, 0, 0);
+        if (b + PD < B) {
+            const int32_t *cn = cat_all + ix[b + PD] * FTA;
+            for (int32_t s = 0; s < FT; s++) {
+                if (hi[s] - lo[s] < 4096) continue;           /* small fields stay cache-resident */
+                int64_t v = (int64_t)cn[cols[s]] + lo[s];
+                if (v < lo[s]) v = lo[s];
+                if (v > hi[s]) v = hi[s];
+                __builtin_prefetch(&stamp[v], 1, 0);
+                __builtin_prefetch(&slotmap[v], 1, 0);
+            }
+        }
+        const int32_t *c = cat_all + ix[b] * FTA;
+        memcpy(dense + b * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+        memcpy(label + b * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+        int32_t *f = fid + b * FT;
+        float *ww = w + b * FT;
+        int32_t *iv = inv + b * FT;
+        for (int32_t s = 0; s < FT; s++) {
+            int32_t raw = c[cols[s]];
+            int64_t v = (int64_t)raw + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            int32_t id = (int32_t)v;
+            f[s] = id;
+            ww[s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+            if (stamp[id] != epoch) {
+                stamp[id] = epoch;
+                int32_t cg = id % DP;
+                int32_t k = cnt[cg]++;
+                int32_t sl;
+                if (k < us) { sl = cg * us + k; uq[sl] = id; }
+                else { sl = cg * us + us - 1; uq[sl] = pad_base + sl; ov++; }
+                slotmap[id] = sl;
+                U++;
+            }
+            iv[s] = slotmap[id];
+        }
+    }
+    *overflow_rows = ov;
+    int64_t nl = n / DP;
+    for (int32_t s = 0; s < DP; s++)
+        scan_plan(inv + s * nl, nl, UP, perm + s * nl, cont + s * nl, ends + (int64_t)s * UP, start);
+    return U;
+}
+
+/* small-field side outputs for --small-dense: sid[b, k] = clip(raw, 0, svoc[k]-1) + soff[k], sw = pad weight. */
+void small_ids(const int32_t *cat_all, int32_t FTA, const int64_t *ix, int64_t B, const int32_t *scols, int32_t NS,
+               const int32_t *soff, const int32_t *svoc, int32_t pad_id, int32_t *sid, float *sw) {
+    for (int64_t b = 0; b < B; b++) {
+        const int32_t *c = cat_all + ix[b] * FTA;
+        for (int32_t k = 0; k < NS; k++) {
+            int32_t raw = c[scols[k]];
+            int32_t v = raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw);
+            sid[b * NS + k] = v + soff[k];
+            sw[b * NS + k] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+        }
+    }
+}
+
+/* --small-dense NKI path: slocT[DP][NS][BL] as fp16 bit patterns (tab[v + 1] = fp16 bits of v, v in [-1, vmax]);
+   v = local id (clip to vocab) or -1 for a pad slot. */
+void small_ids_T(const int32_t *cat_all, int32_t FTA, const int64_t *ix, int64_t B, const int32_t *scols, int32_t NS,
+                 const int32_t *svoc, int32_t pad_id, int32_t DP, const uint16_t *tab, uint16_t *out) {
+    /* blocked: 256 samples into a local [NS][256] buffer, then NS contiguous 512-byte row writes */
+    enum { BK = 64 };
+    uint16_t buf[64][BK];
+    int64_t BL = B / DP;
+    for (int64_t b0 = 0; b0 < B; b0 += BK) {
+        int64_t nb = (B - b0 < BK) ? B - b0 : BK;
+        for (int64_t j = 0; j < nb; j++) {
+            int64_t b = b0 + j;
+            if (j + 8 < nb) __builtin_prefetch(cat_all + ix[b + 8] * FTA, 0, 0);
+            const int32_t *c = cat_all + ix[b] * FTA;
+            for (int32_t k = 0; k < NS; k++) {
+                int32_t raw = c[scols[k]];
+                int32_t v = (pad_id >= 0 && raw == pad_id) ? -1 : (raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw));
+                buf[k][j] = tab[v + 1];
+            }
+        }
+        /* a block never straddles shards when BL % BK == 0; handle the general case per sample run */
+        int64_t j = 0;
+        while (j < nb) {
+            int64_t b = b0 + j, sh = b / BL, pos = b % BL;
+            int64_t run = BL - pos;
+            if (run > nb - j) run = nb - j;
+            for (int32_t k = 0; k < NS; k++)
+                memcpy(out + (sh * NS + k) * BL + pos, &buf[k][j], sizeof(uint16_t) * run);
+            j += run;
+        }
+    }
+}
+
+/* prep_all3 = prep_all2 + small_ids_T in the same pass over each sampled row (cat row read once). */
+int64_t prep_all3(const int32_t *cat_all, int32_t FTA, const int32_t *cols, const float *dense_all, int32_t ND,
+                  const float *label_all, int32_t NT, const int64_t *ix, int64_t B, int32_t FT,
+                  const int32_t *lo, const int32_t *hi, int32_t pad_id, int32_t DP, int32_t UP,
+                  int32_t *stamp, int32_t epoch, int32_t *slotmap, int32_t pad_base,
+                  int32_t *fid, float *w, float *dense, float *label, int32_t *inv, int32_t *uq,
+                  int32_t *perm, float *cont, int32_t *ends, int32_t *start, int64_t *overflow_rows,
+                  const int32_t *scols, int32_t NS, const int32_t *svoc, const uint16_t *tab, uint16_t *sout) {
+    int64_t n = B * (int64_t)FT;
+    int32_t us = UP / DP;
+    int32_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for (int32_t s = 0; s < UP; s++) uq[s] = pad_base + s;
+    int64_t U = 0, ov = 0, BL = B / DP;
+    enum { BK = 64 };
+    uint16_t buf[64][BK];
+    const int PD = 6;
+    for (int64_t b0 = 0; b0 < B; b0 += BK) {
+        int64_t nb = (B - b0 < BK) ? B - b0 : BK;
+        for (int64_t j = 0; j < nb; j++) {
+            int64_t b = b0 + j;
+            if (b + 2 * PD < B) __builtin_prefetch(cat_all + ix[b + 2 * PD] * FTA, 0, 0);
+            if (b + PD < B) {
+                const int32_t *cn = cat_all + ix[b + PD] * FTA;
+                for (int32_t s = 0; s < FT; s++) {
+                    if (hi[s] - lo[s] < 4096) continue;
+                    int64_t v = (int64_t)cn[cols[s]] + lo[s];
+                    if (v < lo[s]) v = lo[s];
+                    if (v > hi[s]) v = hi[s];
+                    __builtin_prefetch(&stamp[v], 1, 0);
+                    __builtin_prefetch(&slotmap[v], 1, 0);
+                }
+            }
+            const int32_t *c = cat_all + ix[b] * FTA;
+            memcpy(dense + b * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+            memcpy(label + b * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+            int32_t *f = fid + b * FT;
+            float *ww = w + b * FT;
+            int32_t *iv = inv + b * FT;
+            for (int32_t s = 0; s < FT; s++) {
+                int32_t raw = c[cols[s]];
+                int64_t v = (int64_t)raw + lo[s];
+                if (v < lo[s]) v = lo[s];
+                if (v > hi[s]) v = hi[s];
+                int32_t id = (int32_t)v;
+                f[s] = id;
+                ww[s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+                if (stamp[id] != epoch) {
+                    stamp[id] = epoch;
+                    int32_t cg = id % DP;
+                    int32_t k = cnt[cg]++;
+                    int32_t sl;
+                    if (k < us) { sl = cg * us + k; uq[sl] = id; }
+                    else { sl = cg * us + us - 1; uq[sl] = pad_base + sl; ov++; }
+                    slotmap[id] = sl;
+                    U++;
+                }
+                iv[s] = slotmap[id];
+            }
+            for (int32_t k = 0; k < NS; k++) {
+                int32_t raw = c[scols[k]];
+                int32_t v = (pad_id >= 0 && raw == pad_id) ? -1 : (raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw));
+                buf[k][j] = tab[v + 1];
+            }
+        }
+        int64_t j = 0;
+        while (j < nb) {
+            int64_t b = b0 + j, sh = b / BL, pos = b % BL;
+            int64_t run = BL - pos;
+            if (run > nb - j) run = nb - j;
+            for (int32_t k = 0; k < NS; k++)
+                memcpy(sout + (sh * NS + k) * BL + pos, &buf[k][j], sizeof(uint16_t) * run);
+            j += run;
+        }
+    }
+    *overflow_rows = ov;
+    if (perm == 0) return U;                              /* owner-segsum path builds its own plan */
+    int64_t nl = n / DP;
+    for (int32_t s = 0; s < DP; s++)
+        scan_plan(inv + s * nl, nl, UP, perm + s * nl, cont + s * nl, ends + (int64_t)s * UP, start);
+    return U;
+}
+
+/* Owner-side segsum plan (--owner-segsum): inv[NT] global slots of ALL cores' positions (core-major, the order of a
+   tiled all_gather of grow). For owner c: its positions sorted by slot (perm[c][cap], pads -> 0 with cont 0, after
+   all real runs), run-continue flags, ends[c][us] (last sorted index of local slot k, or cap if empty / dropped).
+   start[UP+1], tmp[NT] scratch. Returns the number of positions dropped (owner count > cap). */
+int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32_t cap,
+                   int32_t *perm, float *cont, int32_t *ends, int32_t *start, int32_t *tmp) {
+    counting_perm(inv, NT, UP, tmp, start);           /* start[k] = exclusive end of key k */
+    int32_t us = UP / DP;
+    int64_t ov = 0;
+    for (int32_t c = 0; c < DP; c++) {
+        int32_t k0 = c * us;
+        int64_t b = (k0 == 0) ? 0 : start[k0 - 1];
+        int64_t e = start[k0 + us - 1];
+        int64_t n = e - b;
+        if (n > cap) { ov += n - cap; n = cap; }
+        int32_t *pc = perm + (int64_t)c * cap;
+        float *cc = cont + (int64_t)c * cap;
+        int32_t *ec = ends + (int64_t)c * us;
+        memcpy(pc, tmp + b, sizeof(int32_t) * n);
+        for (int64_t j = n; j < cap; j++) pc[j] = 0;
+        for (int64_t j = 0; j < cap; j++) cc[j] = 0.0f;
+        int64_t prev = b;
+        for (int32_t k = 0; k < us; k++) {
+            int64_t ke = start[k0 + k];
+            int64_t lb = prev - b, le = ke - b;
+            prev = ke;
+            if (le > n) le = n;
+            if (lb > n) lb = n;
+            if (le > lb) {
+                ec[k] = (int32_t)(le - 1);
+                for (int64_t j = lb + 1; j < le; j++) cc[j] = 1.0f;
+            } else {
+                ec[k] = cap;
+            }
+        }
+    }
+    return ov;
+}

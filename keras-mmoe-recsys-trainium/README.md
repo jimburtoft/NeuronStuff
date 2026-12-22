@@ -7,7 +7,14 @@ model is written in Keras 3 and runs on the JAX backend. The guide covers:
 - a checker that finds Trainium blockers in your own Keras model before you rent hardware.
 
 It uses only public software: the Neuron SDK 2.34 DLAMI (`jax 0.11.2` + `jax_neuronx`) plus Keras 3 and optax from
-pip. No NxD, no custom kernels.
+pip. No NxD.
+
+There are two paths:
+- **Basic** (`run_kuairand.sh`): plain Keras layers and XLA only, no custom kernels. Start here; it is the easiest to
+  adapt to your own model.
+- **Fast** (`run_kuairand_fast.sh`): the same model and data, with custom [NKI](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/)
+  embedding kernels, a sharded embedding table and a C input pipeline. It runs **about 9.3M samples/s on one
+  Trainium2 device**, 15x the basic 4-core number. See [The fast path](#the-fast-path-nki-kernels-93m-samplessdevice).
 
 ## The model and data
 - **Data:** [KuaiRand-1K](https://huggingface.co/datasets/RuihaoZhang/KuaiRand-1k). It holds 11.7M interactions from a
@@ -77,6 +84,52 @@ Criteo AUC is measured on the first 1M validation rows.
   passes.
 - **Correctness:** 4-core data parallel matches 1 core. On the same global batch the loss agrees to 1.5e-5 on device.
 - **Compiled graphs** are cached per process. A restart compiles again.
+
+## The fast path (NKI kernels, 9.3M samples/s/device)
+```bash
+./run_kuairand_fast.sh          # 3 epochs, all 4 NeuronCores, global batch 98,304
+```
+Measured on trn2.3xlarge, SDK 2.34, 2026-12-22. Embedding dim 16, bf16 tower compute, KuaiRand-1K, full validation
+split:
+
+| Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
+|---|---|---|---|---|---|
+| Fast path, 3 epochs, 3 seeds | 10.6 ms | **9.3M samples/s** | 0.7306-0.7315 | 0.7532-0.7546 | 0.899-0.906 |
+| Same, global batch 131,072 | 14.9 ms | 8.8M samples/s | 0.7290 | 0.7516 | 0.886 |
+
+AUC here is after 3 epochs, so it is not directly comparable with the 1-epoch table above.
+
+What is different from the basic path (flags in parentheses):
+1. **Sharded embedding table** (`--table sharded`). Each NeuronCore owns the rows whose id % 4 equals its index. A
+   step gathers only the batch's unique rows from their owners (all-gather), and each owner updates its own rows.
+2. **Host dedup in C** (`--dedup host2 --own-acc`, `recsys/_native/prep_fast.c`, compiled on first use with `cc`).
+   One pass over each batch builds the unique ids grouped by owner and the sorted segment plans. It runs in
+   background threads, which also issue the transfers to the device (`--worker-put`).
+3. **NKI kernels** (`nki/`):
+   - `emb_fwd.py`: gather + weighted-sum pooling for the large fields, split across both physical cores of each
+     NeuronCore.
+   - `small_pool.py`: the 32 small-vocabulary fields (vocab <= 1,024; `--small-dense 1024`) are pooled with one-hot
+     matrix multiplies on the TensorEngine, forward and backward, instead of gathers and scatters.
+   - `segsum_scan.py`: the gradient segment-sum, as a sorted scan with no indirect scatter (`--segsum scan`). With
+     the sharded table, every core's row gradients are all-gathered and each owner sums only its own rows.
+4. **Tower layout** (`--tower fused --head-mode fma5 --tower-dtype bfloat16`). The same MMoE math, written to avoid
+   patterns that are slow on Trainium:
+   - no `concatenate` before the first Dense; it is applied as a sum of matmuls on slices of its weight;
+   - the expert outputs are `unstack`ed into a list, so the backward needs no pad + add;
+   - the gate mixture is broadcast multiply-adds and per-task 2-D matmuls instead of batch-dim einsums with an
+     8-wide contraction.
+5. **Row-wise Adagrad** as before, with each owned row stored next to its accumulator, so one gather and one scatter
+   update both. Adam on the flattened dense weights (`--adam-flat`).
+
+Batch size: 98,304 gave the best throughput *and* the best AUC on this data (it gives more update steps per epoch
+than 131,072 at the same learning rate). Above 131,072 the per-sample speed drops. Below 98,304 the step is fast
+enough that the host input pipeline (12 vCPUs on this instance) becomes the limit.
+
+Constraints of the fast path:
+- trn2 with LNC=2 and `--dp 4` (one Trainium2 device). Tested at embedding dim 16.
+- Rows are sharded, so tables can be ~4x larger than in the basic path.
+- Changing the model beyond `--cfg` sizes means editing `TowerFused` in `recsys/model.py`, which uses JAX-only
+  pieces (`jax.custom_vjp`, `shard_map`). The basic `Tower` stays backend-agnostic Keras.
 
 ## How it works (and why it is built this way)
 The first version kept each Keras `Embedding` table and trained it with Adam, as a TensorFlow model usually does. That
@@ -172,9 +225,12 @@ routing.
 ## Files
 | File | What it is |
 |---|---|
-| `run_kuairand.sh` | One-shot: install, download, prepare, train, evaluate |
-| `recsys/model.py` | Spec-driven Keras 3 `Tower` (any number of fields, slots and tasks; soft MMoE or top-k MoE) and `topk_mask` |
-| `recsys/train.py` | JAX trainer: fused table, host dedup prefetch, row-wise Adagrad + Adam, `--dp` data parallel, AUC/logloss eval, `--platform cpu` reference mode |
+| `run_kuairand.sh` | One-shot: install, download, prepare, train, evaluate (basic path) |
+| `run_kuairand_fast.sh` | The same, with the fast path (4 cores, NKI kernels, 3 epochs) |
+| `nki/` | NKI kernels for the fast path (`emb_fwd`, `small_pool`, `segsum_scan`; others are experimental options) |
+| `recsys/_native/` | C host prep for the fast path, compiled on first use |
+| `recsys/model.py` | Spec-driven Keras 3 `Tower` (any number of fields, slots and tasks; soft MMoE or top-k MoE), `topk_mask`, and the fast-path `TowerFused` |
+| `recsys/train.py` | JAX trainer: fused table, host dedup prefetch, row-wise Adagrad + Adam, `--dp` data parallel, AUC/logloss eval, `--platform cpu` reference mode, and the fast-path options. Flags not used by the two run scripts are experimental. |
 | `data/prep_kuairand.py` | KuaiRand-1K -> arrays + `spec.json` (multi-table join, multi-hot, time split, 3 tasks) |
 | `data/prep_csv.py` | Flat CSV (Criteo layout) -> arrays + `spec.json` |
 | `tools/check_model.py` | Trainium readiness checker for your Keras/TF model (JAX or `--tf` route, optional trn2 compile) |
