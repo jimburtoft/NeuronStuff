@@ -19,8 +19,14 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+import os as _os
 P = 128
 NT = 512
+SPLIT = _os.environ.get("RECSYS_SP_SPLIT", "0") == "1"     # PSUM->SBUF output copies on ScalarE (VectorE does the compares)
+
+
+def _eng(k):
+    return (nisa.engine.scalar if (SPLIT and k % 2) else nisa.engine.vector)
 
 
 @nki.jit
@@ -54,7 +60,7 @@ def small_pool_fwd(slocT, sel, vidc, wexp, spans: tuple, ncores: int):
                 nisa.nc_matmul(dst=ps[0:P, c0:c1], stationary=oh[0:P, k, q * P:(q + 1) * P],
                                moving=w_s[0:P, k, c0:c1], accumulate=(k > 0))
             o = nl.ndarray((P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=o, src=ps)
+            nisa.tensor_copy(dst=o, src=ps, engine=(nisa.engine.scalar if SPLIT else nisa.engine.vector))
             nisa.dma_copy(dst=out[n0 + q * P:n0 + (q + 1) * P, 0:C], src=o)
     return out
 

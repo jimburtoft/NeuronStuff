@@ -26,6 +26,7 @@ import os as _os
 D = int(_os.environ.get("RECSYS_EMB_DIM", "16"))
 MB = int(_os.environ.get("RECSYS_SEG_MB", "16"))
 G = P * MB
+VEC = _os.environ.get("RECSYS_SEG_VEC", "1") == "1"   # broadcast scan / fix-up instead of per-column loops
 
 
 def _gather_rows(src, idx_hbm, off):
@@ -61,9 +62,14 @@ def _scan_chunks(grow, perm, cont, scanned, carry_hbm, c_start, n_chunks, pid):
         nisa.tensor_copy(dst=cz, src=cf)
         nisa.memset(dst=cz[0:P, 0:1], value=0.0)                                         # break at partition start
         s = nl.ndarray((P, MB, D), dtype=nl.float32, buffer=nl.sbuf)
-        for d in range(D):
-            nisa.tensor_tensor_scan(dst=s[0:P, 0:MB, d], data0=cz, data1=x3[0:P, 0:MB, d], initial=0.0,
-                                    op0=nl.multiply, op1=nl.add)
+        if VEC:
+            # one scan over the d-major view [P, D, MB]: the flattened sequence resets at every m=0 (cz[:, 0] = 0)
+            nisa.tensor_tensor_scan(dst=s.permute((0, 2, 1)), data0=cz.expand_dim(1).broadcast(1, D),
+                                    data1=x3.permute((0, 2, 1)), initial=0.0, op0=nl.multiply, op1=nl.add)
+        else:
+            for d in range(D):
+                nisa.tensor_tensor_scan(dst=s[0:P, 0:MB, d], data0=cz, data1=x3[0:P, 0:MB, d], initial=0.0,
+                                        op0=nl.multiply, op1=nl.add)
         # mask[p, m] = 1 while the partition's first run continues the previous partition's last run
         msk = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor_scan(dst=msk, data0=cf, data1=zeros_mb, initial=1.0, op0=nl.multiply, op1=nl.add)
@@ -96,9 +102,15 @@ def _scan_chunks(grow, perm, cont, scanned, carry_hbm, c_start, n_chunks, pid):
         nisa.nc_transpose(dst=ci_ps, data=ci_t)
         ci = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=ci, src=ci_ps)
-        for d in range(D):
-            nisa.scalar_tensor_tensor(dst=s[0:P, 0:MB, d], data=msk, op0=nl.multiply, operand0=ci[0:P, d:d + 1],
-                                      op1=nl.add, operand1=s[0:P, 0:MB, d])
+        if VEC:
+            fx = nl.ndarray((P, MB, D), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=fx, data1=msk.expand_dim(2).broadcast(2, D), data2=ci.expand_dim(1).broadcast(1, MB),
+                               op=nl.multiply)
+            nisa.tensor_tensor(dst=s, data1=s, data2=fx, op=nl.add)
+        else:
+            for d in range(D):
+                nisa.scalar_tensor_tensor(dst=s[0:P, 0:MB, d], data=msk, op0=nl.multiply, operand0=ci[0:P, d:d + 1],
+                                          op1=nl.add, operand1=s[0:P, 0:MB, d])
         nisa.dma_copy(dst=scanned.ap(pattern=[[MB * D, P], [1, MB * D]], offset=base * D),
                       src=s.reshape((P, MB * D)))
 

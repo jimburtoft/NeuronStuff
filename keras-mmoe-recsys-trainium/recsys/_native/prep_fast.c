@@ -308,7 +308,7 @@ int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32
         float *cc = cont + (int64_t)c * cap;
         int32_t *ec = ends + (int64_t)c * us;
         memcpy(pc, tmp + b, sizeof(int32_t) * n);
-        for (int64_t j = n; j < cap; j++) pc[j] = 0;
+        for (int64_t j = n; j < cap; j++) pc[j] = (int32_t)(j % NT);   /* distinct rows: avoid same-address gathers (cont=0, never read) */
         for (int64_t j = 0; j < cap; j++) cc[j] = 0.0f;
         int64_t prev = b;
         for (int32_t k = 0; k < us; k++) {
@@ -321,7 +321,7 @@ int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32
                 ec[k] = (int32_t)(le - 1);
                 for (int64_t j = lb + 1; j < le; j++) cc[j] = 1.0f;
             } else {
-                ec[k] = cap;
+                ec[k] = cap + (k % 128);              /* the kernel zeroes rows cap..cap+127; spread the reads */
             }
         }
     }

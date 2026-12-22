@@ -13,8 +13,8 @@ There are two paths:
 - **Basic** (`run_kuairand.sh`): plain Keras layers and XLA only, no custom kernels. Start here; it is the easiest to
   adapt to your own model.
 - **Fast** (`run_kuairand_fast.sh`): the same model and data, with custom [NKI](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/)
-  embedding kernels, a sharded embedding table and a C input pipeline. It runs **about 9.3M samples/s on one
-  Trainium2 device**, 15x the basic 4-core number. See [The fast path](#the-fast-path-nki-kernels-93m-samplessdevice).
+  embedding kernels, a sharded embedding table and a C input pipeline. It runs **about 9.7M samples/s on one
+  Trainium2 device**, 16x the basic 4-core number. See [The fast path](#the-fast-path-nki-kernels-97m-samplessdevice).
 
 ## The model and data
 - **Data:** [KuaiRand-1K](https://huggingface.co/datasets/RuihaoZhang/KuaiRand-1k). It holds 11.7M interactions from a
@@ -85,7 +85,7 @@ Criteo AUC is measured on the first 1M validation rows.
 - **Correctness:** 4-core data parallel matches 1 core. On the same global batch the loss agrees to 1.5e-5 on device.
 - **Compiled graphs** are cached per process. A restart compiles again.
 
-## The fast path (NKI kernels, 9.3M samples/s/device)
+## The fast path (NKI kernels, 9.7M samples/s/device)
 ```bash
 ./run_kuairand_fast.sh          # 3 epochs, all 4 NeuronCores, global batch 98,304
 ```
@@ -94,7 +94,7 @@ split:
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| Fast path, 3 epochs, 3 seeds | 10.6 ms | **9.3M samples/s** | 0.7306-0.7315 | 0.7532-0.7546 | 0.899-0.906 |
+| Fast path, 3 epochs, 3 seeds | 10.2 ms | **9.7M samples/s** | 0.7306-0.7315 | 0.7532-0.7546 | 0.899-0.906 |
 | Same, global batch 131,072 | 14.9 ms | 8.8M samples/s | 0.7290 | 0.7516 | 0.886 |
 
 AUC here is after 3 epochs, so it is not directly comparable with the 1-epoch table above.
@@ -107,7 +107,7 @@ What is different from the basic path (flags in parentheses):
    background threads, which also issue the transfers to the device (`--worker-put`).
 3. **NKI kernels** (`nki/`):
    - `emb_fwd.py`: gather + weighted-sum pooling for the large fields, split across both physical cores of each
-     NeuronCore.
+     NeuronCore. Each indirect-DMA gather covers 16 x 128 samples, which keeps the descriptor overhead per row low.
    - `small_pool.py`: the 32 small-vocabulary fields (vocab <= 1,024; `--small-dense 1024`) are pooled with one-hot
      matrix multiplies on the TensorEngine, forward and backward, instead of gathers and scatters.
    - `segsum_scan.py`: the gradient segment-sum, as a sorted scan with no indirect scatter (`--segsum scan`). With
