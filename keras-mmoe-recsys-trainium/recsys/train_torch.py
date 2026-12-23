@@ -1630,6 +1630,16 @@ if FUSED:
         return torch.stack(losses), newp, am, av, at, S_new, S_acc
 
     _c_fused_k = (torch.compile(_fused_k, backend=CB) if CB else _fused_k) if KSTEP > 1 else None
+    if os.environ.get("RECSYS_T_SKIPGUARD") == "1" and CB:
+        _c_fused_sg0 = _c_fused
+        _SG = {"n": 0}
+
+        def _c_fused(*xs):            # after warm-up: skip guard evaluation (shapes / dtypes never change)
+            if _SG["n"] < 3:
+                _SG["n"] += 1
+                return _c_fused_sg0(*xs)
+            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                return _c_fused_sg0(*xs)
     if os.environ.get("RECSYS_T_NOGUARD") == "1" and CB:
         # after the first compile, skip Dynamo guard evaluation on every call (shapes/dtypes never change here)
         _c_fused_g = _c_fused

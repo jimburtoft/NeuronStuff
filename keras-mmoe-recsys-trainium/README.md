@@ -123,6 +123,9 @@ What is different from the basic path (flags in parentheses):
 6. **Device-resident batches** (`--device-resident`). Each distinct batch of the epoch is prepared once. Its device
    arrays stay in memory, and later epochs reuse them in the same order. This needs about 0.65 GB per NeuronCore
    here. Without it (streaming prep every step) the step is about 10.2 ms.
+7. The trainer sets `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0`, so the runtime's completion threads do
+   not busy-poll. Together with device-resident batches, host CPU use drops from about 83 % to about 11 % of the
+   instance's 12 vCPUs, with the same step time.
 
 Batch size: 98,304 gave the best throughput *and* the best AUC on this data (it gives more update steps per epoch
 than 131,072 at the same learning rate). Above 131,072 the per-sample speed drops. Below 98,304 the step is fast

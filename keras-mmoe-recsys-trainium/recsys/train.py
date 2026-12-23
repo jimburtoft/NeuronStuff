@@ -96,6 +96,9 @@ ap.add_argument("--lower-only", default="", help="write the train step StableHLO
 ap.add_argument("--pad-id", type=int, default=-1,
                 help="raw id that marks an empty multi-hot slot (weight 0). -1 = none")
 a = ap.parse_args()
+# the NRT completion threads busy-poll by default; off frees host CPU with no step-time change (measured: JAX fast path
+# 41 % -> 11 % host CPU at 9.37 ms/step). Must be set before the runtime starts.
+os.environ.setdefault("NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION", "0")
 
 os.environ.setdefault("KERAS_BACKEND", "jax")
 if a.platform:
