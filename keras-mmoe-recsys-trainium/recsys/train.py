@@ -72,6 +72,9 @@ ap.add_argument("--small-dense", type=int, default=0,
                 help="--table sharded: fields with vocab <= N use a dense replicated table updated through one-hot "
                      "matmuls (TensorE) + dense row-wise Adagrad; only the larger fields go through the sparse "
                      "dedup/gather/segsum path. 0 = off")
+ap.add_argument("--device-resident", action="store_true",
+                help="prep each distinct batch of the epoch once and keep its device arrays resident; later epochs reuse "
+                     "them (same batch order as streaming: batch i -> i %% batches_per_epoch). Needs the batches to fit in HBM")
 ap.add_argument("--bench-fixed", type=int, default=0,
                 help="benchmark only: prep N batches once and cycle them (host idle -> device-bound step time)")
 ap.add_argument("--worker-put", action="store_true", help="loader workers also do the device_put (async H2D)")
@@ -1337,6 +1340,9 @@ if a.lower_only:
     open(a.lower_only, "w").write(step.lower(F, ACC, tv, ntv, os_, *args).as_text())
     log(event="lowered", path=a.lower_only)
     sys.exit(0)
+if a.device_resident and not a.bench_fixed:
+    a.bench_fixed = len(train["label"]) // B          # every distinct batch of the epoch, in streaming order
+    os.environ["RECSYS_BENCH_DEVCACHE"] = "1"
 loader = Loader(train, total, rng)
 t_last, wait_tot, losses = time.time(), 0.0, []
 t_start = time.time()
@@ -1403,7 +1409,7 @@ def _timed(it):
 _DEVCACHE = {}
 for i, (p, _pre) in enumerate(_timed(iter(_stream))):
     tw = time.time()
-    if os.environ.get("RECSYS_BENCH_DEVCACHE") and a.bench_fixed:   # benchmark: reuse device-resident args
+    if (os.environ.get("RECSYS_BENCH_DEVCACHE") or a.device_resident) and a.bench_fixed:   # reuse device-resident args
         k = i % a.bench_fixed
         if k not in _DEVCACHE:
             _DEVCACHE[k] = _pre if _pre is not None else _to_device(p)

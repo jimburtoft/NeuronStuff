@@ -21,4 +21,4 @@ python "$HERE/recsys/train.py" --data "$DATA/kuairand1k" --out runs/kuairand_fas
   --batch 98304 --up-cap 262144 --emb-dim 16 --pad-id 0 --epochs 3 --log-every 10 \
   --dp 4 --table sharded --emb nki --dedup host2 --own-acc --shard-update --segsum scan \
   --small-dense 1024 --tower fused --head-mode fma5 --tower-dtype bfloat16 --adam-flat \
-  --workers 6 --worker-put --prefetch-device 0 --prefetch 16 "$@"
+  --workers 6 --prefetch-device 0 --prefetch 16 --device-resident "$@"
