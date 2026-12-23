@@ -142,7 +142,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs, 3 seeds | 20.6 ms | **4.8M samples/s** | 0.7312-0.7314 | 0.7540-0.7542 | 0.903-0.907 |
+| PyTorch path, 3 epochs, 3 seeds | 16.3 ms | **6.0M samples/s** | 0.7310-0.7313 | 0.7537-0.7541 | 0.902-0.907 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -157,7 +157,9 @@ How it is built:
 - **A plain torch tower** with Keras-style glorot initialization, so accuracy matches the Keras model. The first
   layer is split into one weight per input part (no concat). The gate mixture is broadcast multiply-adds over a list
   of expert outputs.
-- **A C host input pipeline** (`recsys/_native/prep_fast.c`), as in the JAX path.
+- **A C host input pipeline** (`recsys/_native/prep_fast.c`). Rank 0 deduplicates each global batch once, for
+  all ranks, and hands each rank its slice through a shared-memory ring.
+- **The tower in explicit bf16** (weights and inputs cast per Linear, fp32 gate softmax) instead of autocast.
 
 Gotchas found on the PyTorch path:
 - Write the BCE explicitly (`clamp_min(x,0) - x*y + log1p(exp(-|x|)))`). The compiled

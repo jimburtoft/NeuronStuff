@@ -21,4 +21,4 @@ cd "$HERE/recsys"
 torchrun --nproc_per_node 4 --master_port 29531 train_torch.py --data "$DATA/kuairand1k" --out "$HERE/runs/kuairand_torch" \
   --batch 98304 --emb-dim 16 --pad-id 0 --epochs 3 --log-every 20 \
   --impl torch --emb rowwise --table sharded --emb-fwd nki --segsum nki --small-dense 1024 \
-  --tower-dtype bfloat16 --workers 2 "$@"
+  --tower-dtype bfloat16 --workers 6 "$@"

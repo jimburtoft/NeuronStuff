@@ -63,6 +63,9 @@ a = ap.parse_args()
 
 WORLD = int(os.environ.get("WORLD_SIZE", "1"))
 RANK = int(os.environ.get("RANK", "0"))
+if WORLD > 1:     # 4 ranks share a 12-vCPU host: keep torch's CPU thread pools small (measured -0.5 ms/step)
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
 os.environ["KERAS_BACKEND"] = "torch"                # model.py imports keras; torch backend either way
 os.environ["KERAS_TORCH_DEVICE"] = "cpu"               # build on CPU (Neuron rejects seeded torch.Generator), move after
 import torch  # noqa: E402
@@ -446,6 +449,133 @@ if SHARE:
     os.makedirs(_SHM_DIR, exist_ok=True)
 
 
+SHM = os.environ.get("RECSYS_T_SHM", "1") == "1" and WORLD > 1 and a.table == "sharded"   # rank 0 preps all ranks once
+_SHM_SLOTS = 8
+
+
+def _slice_spec():
+    """(name, shape, dtype) of each per-rank array produced by prep_torch4 for ONE rank."""
+    NS = len(SSLOTS) if SMALL_F else 0
+    return [("w", (BL, PFT), np.float32), ("inv32", (BL, PFT), np.int32), ("dense", (BL, ND), np.float32),
+            ("label", (BL, T), np.float32), ("slocT", (NS, BL), np.float16), ("uq", (UP,), np.int64),
+            ("perm", (OWN_CAP,), np.int32), ("cont", (OWN_CAP,), np.float32), ("ends", (US,), np.int32),
+            ("loc", (US,), np.int64), ("U", (1,), np.int64)]
+
+
+def _prep_all4(ix):
+    """All ranks' inputs in ONE C pass (prep_torch4) + owner plans -> dict name -> array [W, ...]."""
+    import ctypes
+    lib = _clib()
+    if "pt3" not in _CL:
+        _prep_shard_all(ix, only=0)                            # initialises pt3 bindings / owner_plan (takes the lock)
+    with _CL_LOCK:
+        if "pt4" not in _CL:
+            lib.prep_torch4.argtypes = lib.prep_torch3.argtypes
+            lib.prep_torch4.restype = ctypes.c_int64
+            _CL["pt4"] = True
+    tl = _TLS.__dict__
+    if "stamp" not in tl:
+        tl["stamp"] = np.zeros(V, np.int32); tl["slot2"] = np.zeros(V, np.int32); tl["epoch"] = 0
+        tl["ostart"] = np.empty(UP + 1, np.int32); tl["otmp"] = np.empty(B * PFT, np.int32)
+    tl["epoch"] += 1
+    ix64 = np.ascontiguousarray(ix, dtype=np.int64)
+    NS = len(SSLOTS) if SMALL_F else 0
+    o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec()}
+    invg = np.empty(B * PFT, np.int32)
+    uq = np.empty(UP, np.int64)
+    U = lib.prep_torch4(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
+                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, o["slocT"].ctypes.data,
+                        _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T, ix64.ctypes.data, B,
+                        0, BL, _CL["lo_l"].ctypes.data, _CL["hi_l"].ctypes.data, int(a.pad_id), WORLD, UP,
+                        tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V), uq.ctypes.data,
+                        o["w"].ctypes.data, o["inv32"].ctypes.data, invg.ctypes.data, o["dense"].ctypes.data,
+                        o["label"].ctypes.data)
+    assert U >= 0, "owner group overflow"
+    ov = lib.owner_plan(invg.ctypes.data, B * PFT, WORLD, UP, OWN_CAP, o["perm"].ctypes.data, o["cont"].ctypes.data,
+                        o["ends"].ctypes.data, tl["ostart"].ctypes.data, tl["otmp"].ctypes.data)
+    assert ov == 0
+    o["uq"][:] = uq[None, :]
+    u = uq.reshape(WORLD, US)
+    o["loc"][:] = np.where(u < V, u // WORLD, VL + np.arange(US)[None, :])
+    o["U"][:] = U
+    return o
+
+
+class ShmLoader:
+    """Rank 0 runs the prep (worker threads, prep_torch4 = all ranks in one pass) and writes each rank's slice into a
+    ring of shared-memory slots; ranks 1..W-1 read theirs. Per-slot seq numbers / acks in a small control array."""
+
+    def __init__(self, steps, rng):
+        from multiprocessing import shared_memory
+        n = len(train["label"]); nb = n // B
+        order = rng.permutation(n)[:nb * B]
+        self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        self.steps = steps
+        spec = _slice_spec()
+        self.offs, o = {}, 0
+        for k, sh, dt in spec:
+            nbytes = int(np.prod(sh)) * np.dtype(dt).itemsize
+            self.offs[k] = (o, sh, dt); o += (nbytes + 63) // 64 * 64
+        self.per_rank = o
+        self.slot_bytes = o * WORLD
+        tag = os.environ.get("MASTER_PORT", "0")
+        name, cname = f"recsys_ring_{tag}", f"recsys_ctl_{tag}"
+        if RANK == 0:
+            for nm in (name, cname):
+                try:
+                    shared_memory.SharedMemory(name=nm).unlink()
+                except FileNotFoundError:
+                    pass
+            self.shm = shared_memory.SharedMemory(name=name, create=True, size=self.slot_bytes * _SHM_SLOTS)
+            self.ctl = shared_memory.SharedMemory(name=cname, create=True, size=8 * (_SHM_SLOTS + WORLD))
+            np.ndarray((_SHM_SLOTS + WORLD,), np.int64, self.ctl.buf)[:] = -1
+        dist.barrier()
+        if RANK:
+            self.shm = shared_memory.SharedMemory(name=name)
+            self.ctl = shared_memory.SharedMemory(name=cname)
+        self.seq = np.ndarray((_SHM_SLOTS,), np.int64, self.ctl.buf, 0)            # batch index in each slot
+        self.ack = np.ndarray((WORLD,), np.int64, self.ctl.buf, 8 * _SHM_SLOTS)    # last batch consumed per rank
+        if RANK == 0:
+            self.next, self.lock = 0, threading.Lock()
+            self.cv = threading.Condition()
+            for _ in range(a.workers):
+                threading.Thread(target=self.work, daemon=True).start()
+
+    def _view(self, slot, r, k):
+        o, sh, dt = self.offs[k]
+        base = slot * self.slot_bytes + r * self.per_rank + o
+        return np.ndarray(sh, dt, self.shm.buf, base)
+
+    def work(self):
+        while True:
+            with self.lock:
+                i = self.next; self.next += 1
+            if i >= self.steps:
+                return
+            slot = i % _SHM_SLOTS
+            while int(self.ack.min()) < i - _SHM_SLOTS:          # slot still held by a rank that has not consumed it
+                time.sleep(0.0002)
+            o = _prep_all4(self.idx[i % len(self.idx)])
+            for r in range(WORLD):
+                for k in self.offs:
+                    self._view(slot, r, k)[...] = o[k][r]
+            self.seq[slot] = i                                   # publish (after the data writes)
+
+    def _read(self, slot):
+        # zero-copy views (the slot is not reused until every rank has acked a batch _SHM_SLOTS later)
+        return {k: self._view(slot, RANK, k) for k in self.offs}
+
+    def __iter__(self):
+        for i in range(self.steps):
+            slot = i % _SHM_SLOTS
+            while int(self.seq[slot]) != i:
+                time.sleep(0.0001)
+            p = self._read(slot)
+            p["U"] = int(p["U"][0])
+            yield p
+            self.ack[RANK] = i                                  # released after the step that used it was issued
+
+
 def _prep_shard_shared(ix, i):
     """Rank-r loader i-th batch: rank r computes the FULL prep for batch i only if i % W == r (round robin), stores
     every rank's slice to /dev/shm, and the other ranks read theirs -> each global batch is deduped ONCE."""
@@ -728,6 +858,8 @@ class TorchTower(nn.Module):
                                      for _ in range(T)])
 
     def forward(self, rows, w, dense, pooled=None):
+        if _XBF:
+            return self.forward_xbf(rows, w, dense, pooled)
         parts = (pool_runs(rows, w) if pooled is None else (list(pooled) if isinstance(pooled, (list, tuple)) else [pooled])) + [dense]
         # first Linear as a sum of per-part matmuls on column slices of its weight: no concat (a concat feeding the
         # matmul compiled to ~8.4 ms of 2-element transposes at 24k rows; split-K is 0.8 ms)
@@ -775,6 +907,41 @@ class TorchTower(nn.Module):
                 mt = mt + gt[:, k:k + 1] * exl[k]              # broadcast FMAs (VectorE), not an 8-wide matmul
             outs.append(tw(mt))
         return torch.cat(outs, -1)
+
+    def forward_xbf(self, rows, w, dense, pooled=None):
+        """Same math with explicit bf16 casts (no autocast): every Linear's weight / bias and input cast to bf16
+        once; the gate softmax in fp32; the mix as a broadcast multiply + sum over a stacked [B, E, U2]."""
+        bf = torch.bfloat16
+        L = lambda x, m: torch.nn.functional.linear(x, m.weight.to(bf), m.bias.to(bf))
+        parts = (pool_runs(rows, w) if pooled is None else (list(pooled) if isinstance(pooled, (list, tuple)) else [pooled])) + [dense]
+        acc = None
+        for xp, wp in zip(parts, self.l0_parts):
+            y = torch.nn.functional.linear(xp.to(bf), wp.to(bf))
+            acc = y if acc is None else acc + y
+        x = torch.relu(acc + self.bottom[0].bias.to(bf))
+        for lyr in list(self.bottom)[2:]:
+            x = L(x, lyr) if isinstance(lyr, nn.Linear) else lyr(x)
+
+        def seq(x_, sq):
+            for lyr in sq:
+                if isinstance(lyr, nn.Linear):
+                    x_ = L(x_, lyr)
+                elif isinstance(lyr, nn.Sequential):
+                    x_ = seq(x_, lyr)
+                else:
+                    x_ = lyr(x_)
+            return x_
+        ex = torch.stack([seq(x, e) for e in self.experts], 1)              # [B, E, U2] bf16
+        outs = []
+        for g, tw in zip(self.gates, self.towers):
+            gt = torch.softmax(L(x, g).float(), -1).to(bf)
+            mt = (gt.unsqueeze(-1) * ex).sum(1)
+            outs.append(seq(mt, tw))
+        return torch.cat(outs, -1)
+
+
+_XBF = (os.environ.get("RECSYS_T_XBF", "1") == "1" and a.tower_dtype == "bfloat16" and a.impl == "torch"
+        and a.emb_fwd == "nki" and os.environ.get("RECSYS_T_L0SPLIT", "1") == "1")
 
 
 if a.impl == "keras":
@@ -877,7 +1044,9 @@ def fwd_loss(rows, w, dense, y, pooled=None, spooled=None):
     if spooled is not None:
         pooled = [pooled, spooled]
     kw = {} if pooled is None else {"pooled": pooled}
-    if TDT is not None:
+    if _XBF:
+        lg = tower(rows, w, dense, **kw)
+    elif TDT is not None:
         with torch.autocast(device_type="cpu" if a.device == "cpu" else "neuron", dtype=TDT):
             lg = tower(rows, w, dense, **kw)
     else:
@@ -1439,6 +1608,8 @@ if a.max_steps:
     total = min(total, a.max_steps)
 _FIXED = int(os.environ.get("RECSYS_T_FIXED", "0"))       # benchmark: reuse the first N batches (host idle)
 _LC = ProcLoader if os.environ.get("RECSYS_T_PROC", "1") == "1" else Loader
+if SHM and SHARD:
+    _LC = ShmLoader
 loader = _LC(min(total, _FIXED) if _FIXED else total, np.random.default_rng(a.seed))
 t_last, last_i = time.time(), 0
 t0 = time.time()
