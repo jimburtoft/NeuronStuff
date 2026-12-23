@@ -131,6 +131,45 @@ Constraints of the fast path:
 - Changing the model beyond `--cfg` sizes means editing `TowerFused` in `recsys/model.py`, which uses JAX-only
   pieces (`jax.custom_vjp`, `shard_map`). The basic `Tower` stays backend-agnostic Keras.
 
+## PyTorch path (torch-neuronx)
+```bash
+./run_kuairand_torch.sh          # same model, data and NKI kernels; PyTorch Native on 4 NeuronCores (torchrun)
+```
+`recsys/train_torch.py` trains the same spec-driven model with PyTorch Native (`torch.compile(backend="neuron")`,
+SDK 2.34 `torch_neuronx` venv). It uses the same data pipeline, shuffling, optimizers (row-wise Adagrad + Adam)
+and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-12-22, KuaiRand-1K, global batch
+98,304, embedding dim 16:
+
+| Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
+|---|---|---|---|---|---|
+| PyTorch path, 3 epochs, 3 seeds | 20.6 ms | **4.8M samples/s** | 0.7312-0.7314 | 0.7540-0.7542 | 0.903-0.907 |
+
+How it is built:
+- **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
+  `torch.autograd.grad`, functional collectives (`torch.distributed._functional_collectives`), Adam and the
+  embedding update.
+- **The same NKI kernels as the JAX fast path**, registered with `torch_neuronx.nki_op` and wrapped in
+  `torch.autograd.Function`s (`emb_fwd`, `small_pool` fwd/bwd, `segsum_scan`).
+- **Row-sharded joint [table | Adagrad accumulator]:**
+  - every rank owns the rows with `id % 4 == rank`;
+  - the batch's unique rows are `all_gather`ed;
+  - the per-slot gradients are `all_gather`ed and segment-summed by their owner.
+- **A plain torch tower** with Keras-style glorot initialization, so accuracy matches the Keras model. The first
+  layer is split into one weight per input part (no concat). The gate mixture is broadcast multiply-adds over a list
+  of expert outputs.
+- **A C host input pipeline** (`recsys/_native/prep_fast.c`), as in the JAX path.
+
+Gotchas found on the PyTorch path:
+- Write the BCE explicitly (`clamp_min(x,0) - x*y + log1p(exp(-|x|)))`). The compiled
+  `F.binary_cross_entropy_with_logits` loses accuracy above |logit| ~50.
+- Feeding a `torch.cat` of many pieces into a Linear compiled to a very slow layout conversion (about 8 ms at 24k
+  rows per core). Applying the Linear as a sum over weight slices avoids it.
+- A 1-D flat parameter buffer makes `torch.optim.Adam` slow (one element per partition). Shape it `[128, N/128]`.
+- Under `torchrun`, keep all ranks alive (`dist.barrier()`) until rank 0 has finished compiling its eval graph:
+  the compile service is shared between ranks.
+- An NKI indirect-DMA gather of more than about 48 rows per partition fails at runtime (sequencer error), although
+  the simulator accepts it. `nki/emb_fwd.py` splits larger gathers.
+
 ## How it works (and why it is built this way)
 The first version kept each Keras `Embedding` table and trained it with Adam, as a TensorFlow model usually does. That
 spent **92 % of every step** updating embedding tables: 128 of 139 ms on a 297 MB model. Two things on Trainium cause
@@ -227,6 +266,8 @@ routing.
 |---|---|
 | `run_kuairand.sh` | One-shot: install, download, prepare, train, evaluate (basic path) |
 | `run_kuairand_fast.sh` | The same, with the fast path (4 cores, NKI kernels, 3 epochs) |
+| `run_kuairand_torch.sh` | The PyTorch path (torch-neuronx, 4 NeuronCores via torchrun, NKI kernels via `nki_op`) |
+| `recsys/train_torch.py` | PyTorch trainer: same data / model / optimizers / eval as `train.py`; flags not used by the run script are experimental |
 | `nki/` | NKI kernels for the fast path (`emb_fwd`, `small_pool`, `segsum_scan`; others are experimental options) |
 | `recsys/_native/` | C host prep for the fast path, compiled on first use |
 | `recsys/model.py` | Spec-driven Keras 3 `Tower` (any number of fields, slots and tasks; soft MMoE or top-k MoE), `topk_mask`, and the fast-path `TowerFused` |

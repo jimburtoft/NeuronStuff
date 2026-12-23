@@ -20,6 +20,9 @@ D = int(_os.environ.get("RECSYS_EMB_DIM", "16"))
 
 
 KT = int(_os.environ.get("RECSYS_EMB_KT", "16"))   # 128-sample tiles per gather / load / store (32+ fails at runtime: NRT timeout)
+# rows per partition per indirect gather (K * FT) above ~48-64 fails on hardware (sequencer BAD_OPCODE: KT=16 x FT=12
+# and KT=1 x FT=39 both fail, KT=4 x FT=12 = 48 works); cap it
+MAXR = int(_os.environ.get("RECSYS_EMB_MAXR", "48"))
 
 
 @nki.jit
@@ -35,7 +38,7 @@ def emb_fwd(table, fid, w, hot: tuple):
     pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
     nt = B // P // npg
     K = KT
-    while nt % K:
+    while K > 1 and (nt % K or K * FT > MAXR):
         K //= 2
     for t_ in range(nt // K):
         base = (pid * nt + t_ * K) * P                     # first sample of this K-tile group
@@ -45,7 +48,15 @@ def emb_fwd(table, fid, w, hot: tuple):
         it = nl.ndarray((P, K * FT), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=it, data=ldT, op0=nl.add, operand0=0)
         rows = nl.ndarray((P, K * FT * D), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=rows, src=table.ap(pattern=[[D, P * K * FT], [1, D]], vector_offset=it, indirect_dim=0))
+        if K * FT <= MAXR:
+            nisa.dma_copy(dst=rows, src=table.ap(pattern=[[D, P * K * FT], [1, D]], vector_offset=it, indirect_dim=0))
+        else:   # split the indirect gather into column chunks of <= MAXR rows per partition (hardware limit)
+            for c0 in range(0, K * FT, MAXR):
+                c1 = min(K * FT, c0 + MAXR)
+                itc = nl.ndarray((P, c1 - c0), dtype=nl.int32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=itc, src=it[0:P, c0:c1])
+                nisa.dma_copy(dst=rows[0:P, c0 * D:c1 * D],
+                              src=table.ap(pattern=[[D, P * (c1 - c0)], [1, D]], vector_offset=itc, indirect_dim=0))
         # rows[p, (k*FT + s)*D : +D] = table[fid[base + p*K + k, s]]
         wt = nl.ndarray((P, K * FT), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(dst=wt, src=w.ap(pattern=[[K * FT, P], [1, K * FT]], offset=base * FT))

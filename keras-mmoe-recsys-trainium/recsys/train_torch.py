@@ -1,0 +1,1487 @@
+"""PyTorch trainer for the same spec-driven recommender (Keras 3 model on KERAS_BACKEND=torch, or a plain torch
+port), on Trainium via PyTorch Native (torch-neuronx, torch.compile(backend="neuron")) or on CPU.
+
+Same data, shuffling, model math, optimizers and eval as train.py (JAX), so AUC is directly comparable.
+
+Embedding update modes (--emb):
+  dense   : nn.Parameter table, autograd through F.embedding, dense Adagrad over the whole table (the "as written" way)
+  rowwise : the table is a plain tensor. The host dedups the batch (np.unique), the device gathers the batch's unique
+            rows, the compiled forward/backward takes the gathered rows [B, FT, D] as a grad-requiring input (so autograd
+            has no scatter), and the update reduces the row grads with a host-built sorted plan
+            (perm / cumsum / segment ends) and applies row-wise Adagrad to the unique rows only (index_copy).
+
+Usage (trn2, 1 core):
+  source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
+  NEURON_LOGICAL_NC_CONFIG=2 NEURON_RT_VISIBLE_CORES=0 python train_torch.py --data ~/data/kuairand1k --out runs/t \
+      --batch 4096 --emb-dim 12 --pad-id 0 --emb rowwise
+Multi-core: torchrun --nproc_per_node 4 train_torch.py ... --batch <global> (DDP-style all_reduce, backend="neuron")
+"""
+import argparse
+import json
+import os
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--data", required=True)
+ap.add_argument("--out", required=True)
+ap.add_argument("--batch", type=int, default=4096, help="global batch")
+ap.add_argument("--emb-dim", type=int, default=12)
+ap.add_argument("--epochs", type=int, default=1)
+ap.add_argument("--max-steps", type=int, default=0)
+ap.add_argument("--lr", type=float, default=1e-3)
+ap.add_argument("--emb-lr", type=float, default=0.05)
+ap.add_argument("--pad-id", type=int, default=-1)
+ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--device", default="neuron")
+ap.add_argument("--impl", default="keras", choices=["keras", "torch"], help="Keras 3 Tower on torch, or plain torch")
+ap.add_argument("--emb", default="rowwise", choices=["dense", "rowwise"])
+ap.add_argument("--compile", default="neuron", help="torch.compile backend, or none (eager)")
+ap.add_argument("--tower-dtype", default="float32", choices=["float32", "bfloat16"])
+ap.add_argument("--up-cap", type=int, default=0, help="padded unique-row count per core (0 = auto)")
+ap.add_argument("--log-every", type=int, default=50)
+ap.add_argument("--eval-rows", type=int, default=0)
+ap.add_argument("--eval-split", default="valid")
+ap.add_argument("--workers", type=int, default=4)
+ap.add_argument("--prefetch", type=int, default=8)
+ap.add_argument("--cfg", default="", help="JSON overrides of model.DEFAULT_CFG")
+ap.add_argument("--small-dense", type=int, default=0,
+                help="fields with vocab <= N: dense table pooled by the NKI one-hot kernel (nki/small_pool.py); only the "
+                     "larger fields use the sparse gather / segsum / row-wise update (needs --emb-fwd nki --segsum nki)")
+ap.add_argument("--table", default="replicated", choices=["replicated", "sharded"],
+                help="sharded: each rank owns rows id %% W == rank (joint [table | acc]); unique rows are all-gathered, "
+                     "slot grads all-gathered and reduced by the owner (NKI owner segsum); no replicated update")
+ap.add_argument("--emb-fwd", default="xla", choices=["xla", "nki"],
+                help="nki: forward gather + pool with nki/emb_fwd.py (via nki_op); the tower takes pooled fields")
+ap.add_argument("--segsum", default="index_add", choices=["index_add", "nki"],
+                help="nki: per-unique-row grad reduce with the NKI sorted-scan kernel (nki/segsum_scan.py, LNC=2)")
+a = ap.parse_args()
+
+WORLD = int(os.environ.get("WORLD_SIZE", "1"))
+RANK = int(os.environ.get("RANK", "0"))
+os.environ["KERAS_BACKEND"] = "torch"                # model.py imports keras; torch backend either way
+os.environ["KERAS_TORCH_DEVICE"] = "cpu"               # build on CPU (Neuron rejects seeded torch.Generator), move after
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as Fn  # noqa: E402
+
+if a.device == "neuron":
+    import torch_neuronx  # noqa: F401,E402
+if WORLD > 1:
+    import torch.distributed as dist  # noqa: E402
+    dist.init_process_group(backend="neuron" if a.device == "neuron" else "gloo")
+DEV = torch.device(a.device)
+if os.environ.get("RECSYS_T_PINMAIN"):          # pin this rank's main (dispatch) thread to core RANK; loaders elsewhere
+    try:
+        os.sched_setaffinity(0, {RANK})
+    except Exception:  # noqa: BLE001
+        pass
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+os.makedirs(a.out, exist_ok=True)
+LOG = open(os.path.join(a.out, "log.jsonl"), "a") if RANK == 0 else None
+
+
+def log(**kw):
+    if RANK and kw.get("event") != "host":
+        return
+    if RANK:
+        print(json.dumps(kw), flush=True)
+        return
+    kw["t"] = time.time()
+    LOG.write(json.dumps(kw) + "\n")
+    LOG.flush()
+    print(json.dumps(kw), flush=True)
+
+
+# ---------------------------------------------------------------- data (identical to train.py)
+spec = json.load(open(os.path.join(a.data, "spec.json")))
+HOT = [f["hotness"] for f in spec["categorical"]]
+FT = int(sum(HOT))
+if spec.get("id_space", "global") == "global":
+    V = int(spec["total_vocab"])
+    LO = np.zeros(FT, np.int64)
+    HI = np.full(FT, V - 1, np.int64)
+else:
+    vocabs = [f["max_id"] + 1 for f in spec["categorical"]]
+    offs = np.cumsum([0] + vocabs[:-1])
+    LO = np.repeat(offs, HOT)
+    HI = np.repeat(offs + np.array(vocabs) - 1, HOT)
+    V = int(sum(vocabs))
+B = a.batch
+assert B % WORLD == 0
+BL = B // WORLD
+_vocab_f = ([f["max_id"] + 1 for f in spec["categorical"]] if spec.get("id_space", "global") != "global"
+            else [V] * len(HOT))
+SMALL_F = [i for i, v in enumerate(_vocab_f) if a.small_dense and v <= a.small_dense]
+LARGE_F = [i for i in range(len(HOT)) if i not in SMALL_F]
+_slot0 = np.cumsum([0] + HOT[:-1])
+SSLOTS = np.array([_slot0[f] + k for f in SMALL_F for k in range(HOT[f])], np.int64)
+LSLOTS = np.array([_slot0[f] + k for f in LARGE_F for k in range(HOT[f])], np.int64)
+HOT_L = [HOT[f] for f in LARGE_F]
+HOT_S = [HOT[f] for f in SMALL_F]
+PFT = len(LSLOTS) if SMALL_F else FT               # slots per sample on the sparse path
+if SMALL_F:
+    assert a.emb_fwd == "nki" and a.segsum == "nki" and a.emb == "rowwise", "--small-dense needs the NKI path"
+    _soff = np.cumsum([0] + [_vocab_f[f] for f in SMALL_F[:-1]])
+    S_OFF = np.concatenate([[_soff[j]] * HOT[f] for j, f in enumerate(SMALL_F)]).astype(np.int32)
+    S_VOC = np.concatenate([[_vocab_f[f]] * HOT[f] for f in SMALL_F]).astype(np.int32)
+    VS = int(sum(_vocab_f[f] for f in SMALL_F))
+D = a.emb_dim
+T = spec["n_tasks"]
+ND = spec["n_dense"]
+
+
+def load(split):
+    d = {k: np.load(os.path.join(a.data, f"{split}_{k}.npy"), mmap_mode="r") for k in ("dense", "cat", "label")}
+    return {k: np.ascontiguousarray(v) for k, v in d.items()}
+
+
+def fuse(cat):
+    if spec.get("id_space", "global") == "global":
+        return np.clip(cat, 0, V - 1).astype(np.int64)
+    return np.clip(cat.astype(np.int64) + LO, LO, HI)
+
+
+train = load("train")
+def _size_up():
+    """Padded unique-row count: 1.5x the max over 64 sampled batches, rounded to 4096 (like train.py); the step
+    asserts if a batch ever exceeds it. Override with --up-cap."""
+    if a.up_cap:
+        return a.up_cap
+    r = np.random.default_rng(1)
+    n = len(train["label"])
+    cols = LSLOTS if SMALL_F else slice(None)
+    mx = max(len(np.unique(fuse(train["cat"][np.sort(r.choice(n, B, replace=False))])[:, cols])) for _ in range(64))
+    return int(min(np.ceil(B * PFT / 4096) * 4096, np.ceil(1.5 * mx / 4096) * 4096))
+
+
+UP = _size_up()
+if a.segsum == "nki":                                  # NKI scan: UP and N must tile by 2*G = 4096
+    UP = int(np.ceil(UP / 4096) * 4096)
+SHARD = a.table == "sharded"
+if SHARD:
+    assert WORLD > 1 and a.emb_fwd == "nki" and a.segsum == "nki" and a.emb == "rowwise"
+    UP = int(np.ceil(UP / (4096 * WORLD)) * 4096 * WORLD)   # owner groups of us = UP/W slots, each a multiple of 4096
+    US = UP // WORLD
+    VL = -(-V // WORLD)                                    # local rows per shard (id // W)
+    OWN_CAP = int(np.ceil(1.125 * BL * PFT / 4096) * 4096)
+NSCAN = int(np.ceil(BL * PFT / 4096) * 4096)
+PAD_ROW = V                                              # table has UP extra zero rows (pad targets, never trained)
+
+
+_CL = {}
+
+
+_CLIB_LOCK = threading.Lock()
+
+
+def _clib():
+    with _CLIB_LOCK:
+        return _clib_locked()
+
+
+def _clib_locked():
+    if "lib" not in _CL:
+        import ctypes
+        import subprocess
+        import tempfile
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_native", "prep_fast.c")
+        so = os.path.join(tempfile.gettempdir(), f"recsys_prep_fast_t_{os.getuid()}.so")
+        if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+            tmp = f"{so}.{os.getpid()}.tmp"              # per-process temp name: ranks compile concurrently
+            subprocess.run(["cc", "-O3", "-shared", "-fPIC", "-o", tmp, src], check=True, capture_output=True)
+            os.replace(tmp, so)
+        lib = ctypes.CDLL(so)
+        lib.prep_all.argtypes = ([ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_int32] + [ctypes.c_void_p] * 9)
+        lib.prep_all.restype = ctypes.c_int64
+        _CL["lib"] = lib
+        _CL["lo"] = np.ascontiguousarray(LO, dtype=np.int32)
+        _CL["hi"] = np.ascontiguousarray(HI, dtype=np.int32)
+    return _CL["lib"]
+
+
+_TLS = threading.local()
+
+
+def _clib_scan():
+    import ctypes
+    lib = _clib()
+    if "scan" not in _CL:
+        lib.scan_plan.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32] + [ctypes.c_void_p] * 4
+        lib.scan_plan.restype = None
+        _CL["scan"] = lib.scan_plan
+    return _CL["scan"]
+
+
+def prep_c(ix):
+    """C prep (nki segsum path): global-batch dedup (unique rows grouped by owner id % WORLD), inverse, and this
+    rank's sorted scan plan, in one call (~8x faster than the numpy prep)."""
+    lib = _clib()
+    tl = _TLS.__dict__
+    if "last" not in tl:
+        tl["last"] = np.zeros(V, np.int32)
+        tl["slot"] = np.zeros(V, np.int32)
+        tl["start"] = np.empty(UP + 1, np.int32)
+    cat = np.ascontiguousarray(train["cat"][ix], dtype=np.int32)
+    n = B * FT
+    fid = np.empty(n, np.int32); w = np.empty(n, np.float32); inv = np.empty(n, np.int32)
+    uq = np.empty(UP, np.int32)
+    perm = np.empty(n, np.int32); cont = np.empty(n, np.float32); ends = np.empty(WORLD * UP, np.int32)
+    ov = np.zeros(1, np.int64)
+    # dedup with one owner group (DP=1 in prep_fast), scan plans per rank slice (DP=WORLD) -- prep_all does both with
+    # one DP, so call it with DP = WORLD only for the plans: emulate by passing WORLD and UP*WORLD slots? simpler:
+    # run dedup + plans for the whole batch as WORLD shards over a shared UP-slot space (owner grouping disabled
+    # by making every id map to group 0: pass DP=1 and slice the plans ourselves below).
+    U = lib.prep_all(cat.ctypes.data, B, FT, _CL["lo"].ctypes.data, _CL["hi"].ctypes.data, int(a.pad_id), 1, UP,
+                     tl["last"].ctypes.data, tl["slot"].ctypes.data, int(V), fid.ctypes.data, w.ctypes.data,
+                     inv.ctypes.data, uq.ctypes.data, perm.ctypes.data, cont.ctypes.data, ends.ctypes.data,
+                     tl["start"].ctypes.data, ov.ctypes.data)
+    assert ov[0] == 0, "unique rows exceed --up-cap"
+    nl = BL * FT
+    invr = np.ascontiguousarray(inv[RANK * nl:(RANK + 1) * nl])
+    pr = np.empty(NSCAN, np.int32); cr = np.zeros(NSCAN, np.float32); er = np.empty(UP, np.int32)
+    _clib_scan()(invr.ctypes.data, nl, UP, pr.ctypes.data, cr.ctypes.data, er.ctypes.data, tl["start"].ctypes.data)
+    pr[nl:] = np.arange(NSCAN - nl) % nl
+    cr[nl:] = 0.0
+    emp = er >= nl
+    er[emp] = NSCAN + np.arange(int(emp.sum())) % 128                 # empty slots -> the 128 zero rows
+    r0 = RANK * BL
+    uq64 = uq.astype(np.int64)
+    pads = uq64 >= V
+    uq64[pads] = V + (np.arange(UP)[pads] % UP)                       # distinct pad rows
+    return {"dense": train["dense"][ix[r0:r0 + BL]].astype(np.float32),
+            "label": train["label"][ix[r0:r0 + BL]].astype(np.float32),
+            "w": w.reshape(B, FT)[r0:r0 + BL], "inv": inv.reshape(B, FT)[r0:r0 + BL].astype(np.int64),
+            "inv32": np.ascontiguousarray(inv.reshape(B, FT)[r0:r0 + BL]),
+            "uq": uq64, "perm": pr, "cont": cr, "ends": er, "U": int(U)}
+
+
+def prep_c2(ix):
+    """One C call: global dedup (single pass, epoch stamps) + this rank's inverse / weights / dense / labels and its
+    sorted scan plan. Same results as prep_c up to the (arbitrary) unique-slot order."""
+    import ctypes
+    lib = _clib()
+    with _CL_LOCK:
+        _init_pt(lib, ctypes)
+    tl = _TLS.__dict__
+    if "stamp" not in tl:
+        tl["stamp"] = np.zeros(V, np.int32); tl["slot2"] = np.zeros(V, np.int32)
+        tl["start2"] = np.empty(UP + 1, np.int32); tl["epoch"] = 0
+    return _prep_c2_body(ix, lib, tl)
+
+
+_CL_LOCK = threading.Lock()
+
+
+def _init_pt(lib, ctypes):
+    if SMALL_F and "pt2" not in _CL:
+        lib.prep_torch2.argtypes = ([ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                                     ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                                     ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+                                     ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 8
+                                    + [ctypes.c_int32, ctypes.c_void_p])
+        lib.prep_torch2.restype = ctypes.c_int64
+        _CL["lcols"] = np.ascontiguousarray(LSLOTS, dtype=np.int32)
+        _CL["scols"] = np.ascontiguousarray(SSLOTS, dtype=np.int32)
+        _CL["svoc"] = np.ascontiguousarray(S_VOC, dtype=np.int32)
+        _CL["lo_l"] = np.ascontiguousarray(LO[LSLOTS], dtype=np.int32)
+        _CL["hi_l"] = np.ascontiguousarray(HI[LSLOTS], dtype=np.int32)
+        _CL["f16tab"] = np.arange(-1, 1 << 15, dtype=np.float32).astype(np.float16)
+        _CL["pt2"] = True
+    if "pt" not in _CL:
+        lib.prep_torch.argtypes = ([ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                                    ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+                                    ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 8
+                                   + [ctypes.c_int32, ctypes.c_void_p])
+        lib.prep_torch.restype = ctypes.c_int64
+        _CL["cat32"] = np.ascontiguousarray(train["cat"], dtype=np.int32)
+        _CL["dense32"] = np.ascontiguousarray(train["dense"], dtype=np.float32)
+        _CL["label32"] = np.ascontiguousarray(train["label"], dtype=np.float32)
+        _CL["pt"] = True
+
+
+def _prep_c2_body(ix, lib, tl):
+    tl["epoch"] += 1
+    ix64 = np.ascontiguousarray(ix, dtype=np.int64)
+    if SMALL_F:
+        return _prep_c2_small(ix64, lib, tl)
+    nl = BL * FT
+    o = {"w": np.empty((BL, FT), np.float32), "inv32": np.empty((BL, FT), np.int32),
+         "dense": np.empty((BL, ND), np.float32), "label": np.empty((BL, T), np.float32),
+         "uq": np.empty(UP, np.int64), "perm": np.empty(NSCAN, np.int32), "cont": np.empty(NSCAN, np.float32),
+         "ends": np.empty(UP, np.int32)}
+    U = lib.prep_torch(_CL["cat32"].ctypes.data, FT, _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T,
+                       ix64.ctypes.data, B, RANK * BL, BL, _CL["lo"].ctypes.data, _CL["hi"].ctypes.data,
+                       int(a.pad_id), UP, tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V),
+                       o["uq"].ctypes.data, o["w"].ctypes.data, o["inv32"].ctypes.data, o["dense"].ctypes.data,
+                       o["label"].ctypes.data, o["perm"].ctypes.data, o["cont"].ctypes.data, o["ends"].ctypes.data,
+                       NSCAN, tl["start2"].ctypes.data)
+    assert U >= 0, "unique rows exceed --up-cap"
+    o["inv"] = o["inv32"].astype(np.int64)
+    o["U"] = int(U)
+    return o
+
+
+def _prep_c2_small(ix64, lib, tl):
+    NS = len(SSLOTS)
+    o = {"w": np.empty((BL, PFT), np.float32), "inv32": np.empty((BL, PFT), np.int32),
+         "dense": np.empty((BL, ND), np.float32), "label": np.empty((BL, T), np.float32),
+         "uq": np.empty(UP, np.int64), "perm": np.empty(NSCAN, np.int32), "cont": np.empty(NSCAN, np.float32),
+         "ends": np.empty(UP, np.int32), "slocT": np.empty((NS, BL), np.float16)}
+    U = lib.prep_torch2(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
+                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, o["slocT"].ctypes.data,
+                        _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T,
+                        ix64.ctypes.data, B, RANK * BL, BL, _CL["lo_l"].ctypes.data, _CL["hi_l"].ctypes.data,
+                        int(a.pad_id), UP, tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V),
+                        o["uq"].ctypes.data, o["w"].ctypes.data, o["inv32"].ctypes.data, o["dense"].ctypes.data,
+                        o["label"].ctypes.data, o["perm"].ctypes.data, o["cont"].ctypes.data, o["ends"].ctypes.data,
+                        NSCAN, tl["start2"].ctypes.data)
+    assert U >= 0, "unique rows exceed --up-cap"
+    o["U"] = int(U)
+    return o
+
+
+def _prep_shard(ix):
+    return _prep_shard_all(ix, only=RANK)
+
+
+def _prep_shard_all(ix, only=None):
+    """Global dedup + owner plans once; returns the per-rank dicts (list of WORLD, or one if only is set)."""
+    import ctypes
+    lib = _clib()
+    with _CL_LOCK:
+        _init_pt(lib, ctypes)
+        if "pt3" not in _CL:
+            lib.prep_torch3.argtypes = ([ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                                         ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+                                         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                                         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                                         ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64]
+                                        + [ctypes.c_void_p] * 6)
+            lib.prep_torch3.restype = ctypes.c_int64
+            lib.owner_plan.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            lib.owner_plan.restype = ctypes.c_int64
+            if not SMALL_F:
+                _CL["lcols"] = np.arange(FT, dtype=np.int32); _CL["scols"] = np.zeros(1, np.int32)
+                _CL["svoc"] = np.ones(1, np.int32); _CL["lo_l"] = _CL["lo"]; _CL["hi_l"] = _CL["hi"]
+                _CL["f16tab"] = np.arange(-1, 1 << 15, dtype=np.float32).astype(np.float16)
+            _CL["pt3"] = True
+    tl = _TLS.__dict__
+    if "stamp" not in tl:
+        tl["stamp"] = np.zeros(V, np.int32); tl["slot2"] = np.zeros(V, np.int32); tl["epoch"] = 0
+        tl["ostart"] = np.empty(UP + 1, np.int32); tl["otmp"] = np.empty(B * PFT, np.int32)
+    tl["epoch"] += 1
+    ix64 = np.ascontiguousarray(ix, dtype=np.int64)
+    NS = len(SSLOTS) if SMALL_F else 0
+    o = {"w": np.empty((BL, PFT), np.float32), "inv32": np.empty((BL, PFT), np.int32),
+         "dense": np.empty((BL, ND), np.float32), "label": np.empty((BL, T), np.float32),
+         "uq": np.empty(UP, np.int64)}
+    if SMALL_F:
+        o["slocT"] = np.empty((NS, BL), np.float16)
+    invg = np.empty(B * PFT, np.int32)
+    ranks = [only] if only is not None else list(range(WORLD))
+    extra = {}
+    r_first = ranks[0]
+    U = lib.prep_torch3(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
+                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data,
+                        o["slocT"].ctypes.data if SMALL_F else None,
+                        _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T, ix64.ctypes.data, B,
+                        r_first * BL, BL, _CL["lo_l"].ctypes.data, _CL["hi_l"].ctypes.data, int(a.pad_id), WORLD, UP,
+                        tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V), o["uq"].ctypes.data,
+                        o["w"].ctypes.data, o["inv32"].ctypes.data, invg.ctypes.data, o["dense"].ctypes.data,
+                        o["label"].ctypes.data)
+    assert U >= 0, "owner group overflow: raise --up-cap"
+    # owner plan for THIS rank's slots over all ranks' positions (rank-major = all_gather order)
+    perm = np.empty((WORLD, OWN_CAP), np.int32); cont = np.empty((WORLD, OWN_CAP), np.float32)
+    ends = np.empty((WORLD, US), np.int32)
+    ov = lib.owner_plan(invg.ctypes.data, B * PFT, WORLD, UP, OWN_CAP, perm.ctypes.data, cont.ctypes.data,
+                        ends.ctypes.data, tl["ostart"].ctypes.data, tl["otmp"].ctypes.data)
+    assert ov == 0, "owner position cap overflow"
+    outs = []
+    for r_ in ranks:
+        if r_ == r_first:
+            orr = o
+        else:     # per-sample fields for rank r_ (the C pass filled r_first's); slocT / w / inv from the global pass
+            orr = _rank_slice(ix64, invg, r_)
+        orr["perm"], orr["cont"], orr["ends"] = perm[r_].copy(), cont[r_].copy(), ends[r_].copy()
+        u = o["uq"][r_ * US:(r_ + 1) * US]
+        orr["loc"] = np.where(u < V, u // WORLD, VL + np.arange(US)).astype(np.int64)
+        orr["U"] = int(U)
+        orr["uq"] = o["uq"]
+        outs.append(orr)
+    return outs[0] if only is not None else outs
+
+
+def _rank_slice(ix64, invg, r_):
+    """Rank r_'s per-sample inputs from the global inverse (no second dedup): w, inv32, dense, label, slocT."""
+    sl = ix64[r_ * BL:(r_ + 1) * BL]
+    cat = _CL["cat32"][sl]
+    lc = cat[:, _CL["lcols"]]
+    o = {"inv32": np.ascontiguousarray(invg.reshape(B, PFT)[r_ * BL:(r_ + 1) * BL]),
+         "w": ((lc != a.pad_id) if a.pad_id >= 0 else np.ones(lc.shape, bool)).astype(np.float32),
+         "dense": _CL["dense32"][sl], "label": _CL["label32"][sl]}
+    if SMALL_F:
+        sc = cat[:, _CL["scols"]]
+        v = np.where(sc == a.pad_id, -1, np.clip(sc, 0, _CL["svoc"][None, :] - 1)) if a.pad_id >= 0 else \
+            np.clip(sc, 0, _CL["svoc"][None, :] - 1)
+        o["slocT"] = np.ascontiguousarray(v.T.astype(np.float16))
+    return o
+
+
+SHARE = os.environ.get("RECSYS_T_SHARE", "0") == "1" and WORLD > 1 and a.table == "sharded"   # measured slower than per-rank prep
+_SHM_DIR = f"/dev/shm/recsys_{os.environ.get('MASTER_PORT', '0')}"
+if SHARE:
+    os.makedirs(_SHM_DIR, exist_ok=True)
+
+
+def _prep_shard_shared(ix, i):
+    """Rank-r loader i-th batch: rank r computes the FULL prep for batch i only if i % W == r (round robin), stores
+    every rank's slice to /dev/shm, and the other ranks read theirs -> each global batch is deduped ONCE."""
+    owner = i % WORLD
+    path = f"{_SHM_DIR}/b{i}_r{RANK}.npz"
+    if owner == RANK:
+        outs = _prep_shard_all(ix)
+        for r_, o_ in enumerate(outs):
+            if r_ == RANK:
+                continue
+            tmp = f"{_SHM_DIR}/b{i}_r{r_}.tmp.npz"
+            np.savez(tmp, **{k: v for k, v in o_.items() if k != "U"}, U=np.array(o_["U"]))
+            os.replace(tmp, f"{_SHM_DIR}/b{i}_r{r_}.npz")
+        return outs[RANK]
+    while not os.path.exists(path):
+        time.sleep(0.0005)
+    with np.load(path) as z:
+        o = {k: z[k] for k in z.files}
+    os.remove(path)
+    o["U"] = int(o["U"])
+    return o
+
+
+def prep(ix, i=None):
+    if SHARD and SHARE and i is not None:
+        return _prep_shard_shared(ix, i)
+    if SHARD:
+        return _prep_shard(ix)
+    if a.segsum == "nki" and a.emb == "rowwise" and os.environ.get("RECSYS_T_CPREP", "2") == "2":
+        return prep_c2(ix)
+    if a.segsum == "nki" and a.emb == "rowwise" and os.environ.get("RECSYS_T_CPREP", "2") == "1":
+        return prep_c(ix)
+    return prep_py(ix)
+
+
+def prep_py(ix):
+    """Per-rank host work for one global batch: this rank's slice (ids, weights, dense, labels) plus the unique rows
+    of the GLOBAL batch, so every rank has the same unique set and the per-row grads can simply be all-reduced."""
+    catg = train["cat"][ix]
+    fidg = fuse(catg)
+    ix = ix[RANK * BL:(RANK + 1) * BL]
+    cat = catg[RANK * BL:(RANK + 1) * BL]
+    fid = fidg[RANK * BL:(RANK + 1) * BL]
+    w = (cat != a.pad_id).astype(np.float32) if a.pad_id >= 0 else np.ones(cat.shape, np.float32)
+    out = {"dense": train["dense"][ix].astype(np.float32), "label": train["label"][ix].astype(np.float32), "w": w}
+    if a.emb == "dense":
+        out["fid"] = fid.astype(np.int64)
+        return out
+    uq, invg = np.unique(fidg.reshape(-1), return_inverse=True)
+    inv = invg.reshape(B, FT)[RANK * BL:(RANK + 1) * BL].reshape(-1)
+    U = len(uq)
+    assert U <= UP, (U, UP)
+    uqp = np.full(UP, PAD_ROW, np.int64)
+    uqp[:U] = uq
+    uqp[U:] = PAD_ROW + np.arange(UP - U) % UP           # distinct pad rows (unique-index copy stays unique)
+    inv = inv.astype(np.int64)
+    out.update(inv=inv.reshape(BL, FT), uq=uqp, U=U)
+    if a.segsum == "nki":        # sorted plan for the NKI scan; N padded to a multiple of 2*G (both LNC=2 halves)
+        n = BL * FT
+        o1 = np.argsort(inv, kind="stable")
+        ss = inv[o1]
+        perm = (np.arange(NSCAN) % n).astype(np.int32)                   # pads: distinct rows, never read
+        perm[:n] = o1
+        cont = np.zeros(NSCAN, np.float32)
+        cont[1:n] = (ss[1:] == ss[:-1])
+        cnt = np.bincount(inv, minlength=UP)
+        ends = np.where(cnt > 0, np.cumsum(cnt) - 1, NSCAN + np.arange(UP) % 128).astype(np.int32)
+        out.update(perm=perm, cont=cont, ends=ends)
+    if TSEG:     # host-built sorted segment plan: grad rows sorted by unique slot + one-hot-free segment sum
+        perm = np.argsort(inv, kind="stable")
+        cnt = np.bincount(inv, minlength=UP)
+        out["perm"] = perm.astype(np.int64)
+        out["seg"] = np.repeat(np.arange(UP), cnt).astype(np.int64)      # sorted slot of each sorted position
+    return out
+
+
+def _proc_worker(qin, qout):
+    while True:
+        item = qin.get()
+        if item is None:
+            return
+        i, ix = item
+        qout.put((i, prep(ix)))
+
+
+class ProcLoader:
+    """prep() in worker PROCESSES (fork): no GIL contention with the dispatch thread. Results in step order."""
+
+    def __init__(self, steps, rng):
+        import multiprocessing as mp
+        n = len(train["label"])
+        nb = n // B
+        order = rng.permutation(n)[:nb * B]
+        self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        self.steps = steps
+        ctx = mp.get_context("fork")
+        self.qin, self.qout = ctx.Queue(), ctx.Queue(a.prefetch)
+        self.ps = [ctx.Process(target=_proc_worker, args=(self.qin, self.qout), daemon=True) for _ in range(a.workers)]
+        for pr in self.ps:
+            pr.start()
+        self.sent = 0
+        for _ in range(min(steps, a.prefetch + a.workers)):
+            self._send()
+
+    def _send(self):
+        if self.sent < self.steps:
+            self.qin.put((self.sent, self.idx[self.sent % len(self.idx)]))
+            self.sent += 1
+
+    def __iter__(self):
+        buf = {}
+        for i in range(self.steps):
+            while i not in buf:
+                j, p = self.qout.get()
+                buf[j] = p
+            self._send()
+            yield buf.pop(i)
+        for _ in self.ps:
+            self.qin.put(None)
+
+
+class Loader:
+    def __init__(self, steps, rng):
+        n = len(train["label"])
+        nb = n // B
+        order = rng.permutation(n)[:nb * B]
+        self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        self.steps = steps
+        self.buf, self.want, self.next = {}, 0, 0
+        self.cv = threading.Condition()
+        self.lock = threading.Lock()
+        for _ in range(a.workers):
+            threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        _nice = int(os.environ.get("RECSYS_T_NICE", "0"))
+        if _nice:
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), _nice)
+            except Exception:  # noqa: BLE001
+                pass
+        if os.environ.get("RECSYS_T_PINMAIN"):
+            try:
+                os.sched_setaffinity(threading.get_native_id(), set(range(WORLD, os.cpu_count())))
+            except Exception:  # noqa: BLE001
+                pass
+        _cpus = os.environ.get("RECSYS_T_CPUS")             # e.g. "8-11": pin loader threads (per rank offsets)
+        if _cpus:
+            lo_, hi_ = (int(v) for v in _cpus.split("-"))
+            try:
+                os.sched_setaffinity(threading.get_native_id(), set(range(lo_, hi_ + 1)))
+            except Exception:  # noqa: BLE001
+                pass
+        while True:
+            with self.lock:
+                i = self.next
+                self.next += 1
+            if i >= self.steps:
+                return
+            p = prep(self.idx[i % len(self.idx)], i)
+            with self.cv:
+                while i - self.want >= a.prefetch:
+                    self.cv.wait()
+                self.buf[i] = p
+                self.cv.notify_all()
+
+    def __iter__(self):
+        for i in range(self.steps):
+            with self.cv:
+                while i not in self.buf:
+                    self.cv.wait()
+                p = self.buf.pop(i)
+                self.want = i + 1
+                self.cv.notify_all()
+            yield p
+
+
+# ---------------------------------------------------------------- model
+import model as M  # noqa: E402
+
+cfg = dict(M.DEFAULT_CFG, emb_dim=D)
+if a.cfg:
+    cfg.update(json.loads(a.cfg))
+torch.manual_seed(a.seed)
+
+
+def _runs():
+    """Group consecutive single-hot fields into runs: (slot start, n slots, multi-hot?)."""
+    runs, o, cur = [], 0, None
+    for h in HOT:
+        if h == 1:
+            if cur is None:
+                cur = [o, 0]
+            cur[1] += 1
+        else:
+            if cur is not None:
+                runs.append((cur[0], cur[1], False)); cur = None
+            runs.append((o, h, True))
+        o += h
+    if cur is not None:
+        runs.append((cur[0], cur[1], False))
+    return runs
+
+
+RUNS = _runs()
+
+
+def _runs_for(hot):
+    runs, o, cur = [], 0, None
+    for h in hot:
+        if h == 1:
+            if cur is None:
+                cur = [o, 0]
+            cur[1] += 1
+        else:
+            if cur is not None:
+                runs.append((cur[0], cur[1], False)); cur = None
+            runs.append((o, h, True))
+        o += h
+    if cur is not None:
+        runs.append((cur[0], cur[1], False))
+    return runs
+
+
+RUNS_L = _runs_for(HOT_L)
+RUNS_S = _runs_for(HOT_S)
+
+
+def pool_runs_for(rows, w, runs):
+    out = []
+    for s0, n, multi in runs:
+        if multi:
+            out.append((rows[:, s0:s0 + n] * w[:, s0:s0 + n, None]).sum(1))
+        else:
+            out.append(rows[:, s0:s0 + n].reshape(rows.shape[0], n * rows.shape[2]))
+    return out
+
+
+def pool_runs(rows, w):
+    """Pooled [B, F*D] pieces: one contiguous slice per run of single-hot fields (no per-field slicing / 35-way concat,
+    which compiles to a ~120 ms cliff at 24k rows), a weighted sum per multi-hot field."""
+    out = []
+    for s0, n, multi in RUNS:
+        if multi:
+            out.append((rows[:, s0:s0 + n] * w[:, s0:s0 + n, None]).sum(1))
+        else:
+            out.append(rows[:, s0:s0 + n].reshape(rows.shape[0], n * rows.shape[2]))
+    return out
+
+
+_MIXBF = os.environ.get("RECSYS_T_MIXBF", "1") == "1"
+_FUSE1 = os.environ.get("RECSYS_T_FUSE1") == "1"
+_L0SPLIT = os.environ.get("RECSYS_T_L0SPLIT", "1") == "1"
+_HALFG = os.environ.get("RECSYS_T_HALFG") == "1"
+
+
+class TorchTower(nn.Module):
+    """Plain torch port of model.Tower (soft MMoE)."""
+
+    def __init__(self):
+        super().__init__()
+        din = D * len(HOT) + ND
+        bl, h = [], din
+        for u in cfg["bottom"]:
+            bl += [nn.Linear(h, u), nn.ReLU()]
+            h = u
+        self.bottom = nn.Sequential(*bl)
+        H = h
+
+        def mlp(units, h0):
+            ls, h1 = [], h0
+            for u in units:
+                ls += [nn.Linear(h1, u), nn.ReLU()]
+                h1 = u
+            return nn.Sequential(*ls), h1
+        self.experts = nn.ModuleList([mlp(cfg["expert"], H)[0] for _ in range(cfg["n_experts"])])
+        U2 = cfg["expert"][-1]
+        self.gates = nn.ModuleList([nn.Linear(H, cfg["n_experts"]) for _ in range(T)])
+        self.towers = nn.ModuleList([nn.Sequential(mlp(cfg["tower"], U2)[0], nn.Linear(cfg["tower"][-1], 1))
+                                     for _ in range(T)])
+
+    def forward(self, rows, w, dense, pooled=None):
+        parts = (pool_runs(rows, w) if pooled is None else (list(pooled) if isinstance(pooled, (list, tuple)) else [pooled])) + [dense]
+        # first Linear as a sum of per-part matmuls on column slices of its weight: no concat (a concat feeding the
+        # matmul compiled to ~8.4 ms of 2-element transposes at 24k rows; split-K is 0.8 ms)
+        l0 = self.bottom[0]
+        acc, o = None, 0
+        if _L0SPLIT and len(parts) == len(self.l0_parts):
+            for xp, wp in zip(parts, self.l0_parts):
+                y = torch.nn.functional.linear(xp, wp)
+                acc = y if acc is None else acc + y
+        else:
+            for xp in parts:
+                n = xp.shape[-1]
+                y = torch.nn.functional.linear(xp, l0.weight[:, o:o + n])
+                acc = y if acc is None else acc + y
+                o += n
+        x = torch.relu(acc + l0.bias)
+        for lyr in list(self.bottom)[2:]:
+            x = lyr(x)
+        if _FUSE1:   # experts' first layers and the gates as ONE matmul each (same weights, concatenated)
+            E_ = len(self.experts)
+            W1 = torch.cat([e[0].weight for e in self.experts], 0)
+            b1 = torch.cat([e[0].bias for e in self.experts], 0)
+            U1 = self.experts[0][0].out_features
+            e1 = torch.relu(torch.nn.functional.linear(x, W1, b1))
+            exl = []
+            for k, e in enumerate(self.experts):
+                h_ = e1[:, k * U1:(k + 1) * U1]
+                for lyr in list(e)[2:]:
+                    h_ = lyr(h_)
+                exl.append(h_)
+            Wg = torch.cat([g.weight for g in self.gates], 0)
+            bg = torch.cat([g.bias for g in self.gates], 0)
+            glog = torch.nn.functional.linear(x, Wg, bg)
+            gts = [torch.softmax(glog[:, t * E_:(t + 1) * E_], -1) for t in range(len(self.gates))]
+        else:
+            exl = [e(x) for e in self.experts]                 # per-expert [B, U2] (no stack -> no batch einsum)
+            gts = None
+        outs = []
+        for ti, (g, tw) in enumerate(zip(self.gates, self.towers)):
+            gt = torch.softmax(g(x), -1) if gts is None else gts[ti]   # [B, E]
+            if _MIXBF:
+                gt = gt.to(exl[0].dtype)                       # mix in the experts' (bf16) dtype
+            mt = gt[:, 0:1] * exl[0]
+            for k in range(1, len(exl)):
+                mt = mt + gt[:, k:k + 1] * exl[k]              # broadcast FMAs (VectorE), not an 8-wide matmul
+            outs.append(tw(mt))
+        return torch.cat(outs, -1)
+
+
+if a.impl == "keras":
+    import keras  # noqa: E402
+    keras.utils.set_random_seed(a.seed)
+    tower = M.Tower(cfg, spec)
+    tower(np.zeros((2, FT, D), np.float32), np.ones((2, FT), np.float32), np.zeros((2, ND), np.float32))
+    from keras.src.backend.torch.ops import core as _kcore
+    tower = tower.to(DEV)
+    _kcore.DEFAULT_DEVICE = a.device
+else:
+    tower = TorchTower()
+    if os.environ.get("RECSYS_T_INIT", "glorot") == "glorot":     # match Keras Dense defaults (glorot_uniform, zero bias)
+        for mod in tower.modules():
+            if isinstance(mod, nn.Linear):
+                nn.init.xavier_uniform_(mod.weight)
+                nn.init.zeros_(mod.bias)
+    # first-layer weight as separate per-part parameters (same values): [large pooled | small pooled | dense]
+    _widths = ([len(HOT_L) * D, len(HOT_S) * D, ND] if SMALL_F else [len(HOT) * D, ND])
+    tower.l0_parts = nn.ParameterList()
+    if _L0SPLIT and a.emb_fwd == "nki":
+        _o = 0
+        _w0 = tower.bottom[0].weight.data
+        for _n in _widths:
+            tower.l0_parts.append(nn.Parameter(_w0[:, _o:_o + _n].clone()))
+            _o += _n
+        tower.bottom[0].weight.requires_grad_(False)
+    tower = tower.to(DEV)
+if a.tower_dtype == "bfloat16":
+    TDT = torch.bfloat16
+else:
+    TDT = None
+params = [p for p in tower.parameters() if p.requires_grad]
+n_dense = sum(p.numel() for p in params)
+FLAT = os.environ.get("RECSYS_T_FLAT", "1") == "1"
+if WORLD > 1:                                            # identical init on every rank
+    with torch.no_grad():
+        for p in params:
+            dist.broadcast(p.data, 0)
+if FLAT:
+    # one flat fp32 parameter; every module parameter becomes a view into it, so the dense all-reduce and Adam run on
+    # a single tensor (same math as per-tensor Adam)
+    with torch.no_grad():
+        flat_p = torch.cat([p.detach().reshape(-1) for p in params]).to(DEV)
+        _pad = (-flat_p.numel()) % 128
+        flat_p = torch.cat([flat_p, torch.zeros(_pad, device=DEV)]).reshape(128, -1)   # 2-D: Adam on 128 partitions
+    flat_p = nn.Parameter(flat_p)
+    flat_p.grad = torch.zeros_like(flat_p)
+    _o = 0
+    _fd = flat_p.data.reshape(-1)
+    for p in params:
+        n = p.numel()
+        p.data = _fd[_o:_o + n].view_as(p)
+        _o += n
+    _NFLAT = flat_p.numel()
+
+    def _cat_grads(*gs):
+        f = torch.cat([g.reshape(-1) for g in gs])
+        return torch.cat([f, torch.zeros(_NFLAT - f.numel(), device=f.device, dtype=f.dtype)]).reshape(flat_p.shape)
+    opt = torch.optim.Adam([flat_p], lr=a.lr, foreach=True)
+else:
+    opt = torch.optim.Adam(params, lr=a.lr, foreach=True)
+
+rng = np.random.default_rng(a.seed)
+F0 = np.concatenate([rng.uniform(-0.05, 0.05, (V, D)).astype(np.float32), np.zeros((UP, D), np.float32)])
+TJOINT = a.emb == "rowwise" and os.environ.get("RECSYS_T_JOINT", "1") == "1"
+if a.emb == "dense":
+    table = nn.Parameter(torch.from_numpy(F0).to(DEV))
+    acc_t = torch.full_like(table, 0.1)
+elif SHARD:
+    # local shard: rows id = RANK + W*j (j < VL), plus US zero pad rows; joint [table | acc]
+    _ids = np.arange(RANK, V, WORLD)
+    _loc = np.zeros((VL + US, 2 * D), np.float32)
+    _loc[:len(_ids), :D] = F0[_ids]
+    _loc[:, D:] = 0.1
+    table = torch.from_numpy(_loc).to(DEV)
+    acc_t = None
+    del _loc
+else:
+    if TJOINT:      # [V+UP, 2D] = [table | accumulator]: one row gather + one index_put_ per update
+        table = torch.from_numpy(np.concatenate([F0, np.full((V + UP, D), 0.1, np.float32)], 1)).to(DEV)
+        acc_t = None
+    else:
+        table = torch.from_numpy(F0).to(DEV)
+        acc_t = torch.full((V + UP, D), 0.1, device=DEV)
+if SMALL_F:
+    _srows = np.concatenate([np.arange(LO[_slot0[f]], LO[_slot0[f]] + _vocab_f[f]) for f in SMALL_F])
+    S_tab = torch.from_numpy(F0[_srows].copy()).to(DEV).requires_grad_(True)       # [VS, D] dense small table
+    S_acc = torch.full((VS, D), 0.1, device=DEV)
+log(event="start", impl=a.impl, emb=a.emb, compile=a.compile, world=WORLD, B=B, D=D, V=V, UP=UP,
+    dense_params=int(n_dense), table_MB=round((V + UP) * D * 4 / 1e6, 1))
+
+
+def bce(logits, y):   # explicit stable form (compiled F.binary_cross_entropy_with_logits is wrong for |x| > ~50)
+    x = logits.float()
+    return torch.mean(x.clamp_min(0) - x * y + torch.log1p(torch.exp(-x.abs())))
+
+
+def fwd_loss(rows, w, dense, y, pooled=None, spooled=None):
+    if spooled is not None:
+        pooled = [pooled, spooled]
+    kw = {} if pooled is None else {"pooled": pooled}
+    if TDT is not None:
+        with torch.autocast(device_type="cpu" if a.device == "cpu" else "neuron", dtype=TDT):
+            lg = tower(rows, w, dense, **kw)
+    else:
+        lg = tower(rows, w, dense, **kw)
+    return bce(lg, y) * (1.0 / WORLD) if (WORLD > 1 and FLAT) else bce(lg, y)
+
+
+def gather_rows(table, uq, inv):
+    if TJOINT:
+        return table[uq][:, :D][inv]                       # contiguous 2D-row gather, then slice (a strided [uq, :D] gather was 4x slower)
+    return table[uq][inv]                                  # [BL, FT, D]: unique rows, then expand by inverse
+
+
+TSEG = os.environ.get("RECSYS_T_SEG") == "1"
+
+
+def emb_reduce_sorted(g_rows, w, perm, seg):
+    """Same result, from rows pre-sorted by slot: index_add_ with a sorted index (contiguous runs)."""
+    g = (g_rows * w[:, :, None]).reshape(-1, D)[perm]
+    return torch.zeros(UP, D, device=g.device, dtype=g.dtype).index_add_(0, seg, g)
+
+
+def emb_reduce(g_rows, w, inv):
+    """g_rows [BL, FT, D] -> [UP, D] grad per unique row. index_add_ over the inverse (eager: ~10 ms at 160k rows;
+    torch.cumsum on device is ~430 ms eager and its compile does not finish)."""
+    return torch.zeros(UP, D, device=g_rows.device, dtype=g_rows.dtype).index_add_(
+        0, inv.reshape(-1), (g_rows * w[:, :, None]).reshape(-1, D))
+
+
+def emb_apply_joint(table, red, uq):
+    ta = table[uq]                                         # [UP, 2D]
+    a_new = ta[:, D:] + red * red
+    t_new = ta[:, :D] - a.emb_lr * red * torch.rsqrt(a_new)
+    table.index_put_((uq,), torch.cat([t_new, a_new], 1))
+    return table
+
+
+def emb_apply(table, acc, red, uq):
+    """Row-wise Adagrad on the unique rows only, in place (compiled index_put_: ~4 ms)."""
+    a_new = acc[uq] + red * red
+    t_new = table[uq] - a.emb_lr * red * torch.rsqrt(a_new)
+    table.index_put_((uq,), t_new)
+    acc.index_put_((uq,), a_new)
+    return table, acc
+
+
+def adagrad_dense(table, acc, g):
+    acc2 = acc + g * g
+    return table - a.emb_lr * g * torch.rsqrt(acc2), acc2
+
+
+CB = None if a.compile == "none" else a.compile
+comp = (lambda f: torch.compile(f, backend=CB)) if CB else (lambda f: f)
+c_fwd_loss = comp(fwd_loss)
+c_gather = comp(gather_rows)
+c_reduce = emb_reduce if os.environ.get("RECSYS_T_REDUCE", "eager") == "eager" else comp(emb_reduce)
+c_apply = comp(emb_apply)
+c_apply_j = comp(emb_apply_joint)
+
+
+def gather_unique(table, uq):
+    return (table[uq][:, :D] if TJOINT else table[uq]).contiguous()
+
+
+c_gather_u = comp(gather_unique)
+_FOS_T = None
+
+
+def expand_pooled_grad(gp, w):
+    """d loss / d pooled [B, F*D] -> per-slot row grads [B, FT, D] = gp[field(slot)] * w[slot]. Built from contiguous
+    runs (single-hot runs are a reshape; a multi-hot field repeats its grad over its slots)."""
+    Bn = gp.shape[0]
+    parts, fo = [], 0
+    for s0, n, multi in (RUNS_L if SMALL_F else RUNS):
+        if multi:
+            parts.append(gp[:, fo * D:(fo + 1) * D].unsqueeze(1).expand(Bn, n, D)); fo += 1
+        else:
+            parts.append(gp[:, fo * D:(fo + n) * D].reshape(Bn, n, D)); fo += n
+    return torch.cat(parts, 1) * w[:, :, None]
+
+
+c_expand = comp(expand_pooled_grad)
+c_embpool = (lambda r, E, inv, w: EmbPool.apply(r, E, inv, w)) if a.emb_fwd == "nki" else None
+if a.segsum == "nki":
+    for _nd in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nki"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "nki")):
+        if os.path.isdir(_nd):
+            sys.path.insert(0, _nd)
+            break
+    os.environ["RECSYS_EMB_DIM"] = str(D)
+    import segsum_scan as _SS  # noqa: E402
+    from torch_neuronx import nki_op  # noqa: E402
+    _LNC = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+
+    @nki_op("recsys::segsum_scan", mutates_args={})
+    def _nki_segsum(grow: torch.Tensor, perm: torch.Tensor, cont: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+        if _LNC == 2:
+            return _SS.segsum_scan_lnc2[2](grow, perm, cont, ends, UP)
+        return _SS.segsum_scan(grow, perm, cont, ends, UP)
+
+    if a.emb_fwd == "nki":
+        import emb_fwd as _EF  # noqa: E402
+        HOTT = tuple(HOT_L if SMALL_F else HOT)
+
+        @nki_op("recsys::emb_fwd", mutates_args={})
+        def _nki_embfwd(E: torch.Tensor, inv: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return _EF.emb_fwd[2](E, inv, w, HOTT) if _LNC == 2 else _EF.emb_fwd(E, inv, w, HOTT)
+
+        _FOS = torch.tensor(np.repeat(np.arange(len(HOT)), HOT))            # field of slot
+
+        class EmbPool(torch.autograd.Function):
+            """pooled = emb_fwd(E, inv, w); backward returns per-slot row grads g_rows[b,s] = g[b, field(s)] * w[b,s]
+            (the segsum then reduces them per unique row)."""
+            @staticmethod
+            def forward(ctx, rows_dummy, E, inv, w):
+                ctx.save_for_backward(w)
+                return _nki_embfwd(E, inv, w)
+
+            @staticmethod
+            def backward(ctx, g):
+                return g, None, None, None                     # grad wrt "rows_dummy" := grad of pooled [B, F*D]
+
+    if SMALL_F:
+        import small_pool as _SPm  # noqa: E402
+        _pl = _SPm.plan([(_vocab_f[f], HOT[f]) for f in SMALL_F], D)
+        _NC = 2 if _LNC == 2 else 1
+        _sel = torch.from_numpy(_pl["sel"]).to(DEV)
+        _vidc = torch.from_numpy(_pl["vidc"]).to(DEV)
+        _vidr = torch.from_numpy(_pl["vidr"]).to(DEV)
+        _R, _NB = _pl["R"], _pl["NB"]
+        _Gm = np.zeros((_R, VS), np.float32)
+        _Gm[np.arange(_R)[_pl["valid"]], _pl["srow"][_pl["valid"]]] = 1.0
+        _Gm_t = torch.from_numpy(_Gm).to(DEV)                                    # [R, VS] row select
+        _fld1h = torch.from_numpy(np.eye(len(SMALL_F), dtype=np.float32)[_pl["fld"]]).to(DEV)
+        _blk = []
+        for k in range(_NB):
+            c0, c1 = _pl["spans"][k]
+            b_, off = _pl["packs"][k]
+            nfk = (c1 - c0) // D
+            m = np.zeros((128, nfk), np.float32)
+            for p_ in range(128):
+                r = k * 128 + p_
+                if _pl["valid"][r]:
+                    m[p_, _pl["fld"][r] - c0 // D] = 1.0
+            _blk.append((b_ * 512 + off, nfk, torch.from_numpy(m).to(DEV)))
+        _SPANS, _PACKS = _pl["spans"], _pl["packs"]
+
+        @nki_op("recsys::small_pool_fwd", mutates_args={})
+        def _sp_fwd(slocT: torch.Tensor, sel: torch.Tensor, vidc: torch.Tensor, wexp: torch.Tensor) -> torch.Tensor:
+            k = _SPm.small_pool_fwd
+            return k[_NC](slocT, sel, vidc, wexp, _SPANS, _NC) if _NC > 1 else k(slocT, sel, vidc, wexp, _SPANS, _NC)
+
+        @nki_op("recsys::small_pool_bwd", mutates_args={})
+        def _sp_bwd(g: torch.Tensor, slocT: torch.Tensor, sel: torch.Tensor, vidr: torch.Tensor) -> torch.Tensor:
+            k = _SPm.small_pool_bwd
+            return (k[_NC](g, slocT, sel, vidr, _SPANS, _PACKS, _NC) if _NC > 1
+                    else k(g, slocT, sel, vidr, _SPANS, _PACKS, _NC))
+
+        def _wexp_of(S):
+            Sr = _Gm_t @ S                                                       # [R, D]
+            return (_fld1h[:, :, None] * Sr[:, None, :]).reshape(_R, -1).to(torch.bfloat16)
+
+        def _gw_to_gS(gw):
+            g2 = gw.sum(0)                                                       # [P, 1024]
+            rows_ = torch.cat([(g2[:, c:c + nfk * D].reshape(128, nfk, D) * m[:, :, None]).sum(1)
+                               for c, nfk, m in _blk], 0)                       # [R, D]
+            return _Gm_t.t() @ rows_                                             # [VS, D]
+
+        _c_gw = comp(_gw_to_gS)
+        _c_wexp = comp(_wexp_of)
+
+        class SmallPool(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, S, slocT):
+                ctx.save_for_backward(slocT)
+                return _sp_fwd(slocT, _sel, _vidc, _c_wexp(S))
+
+            @staticmethod
+            def backward(ctx, g):
+                (slocT,) = ctx.saved_tensors
+                return _c_gw(_sp_bwd(g.to(torch.bfloat16).contiguous(), slocT, _sel, _vidr)), None
+
+    if SHARD:
+        @nki_op("recsys::segsum_own", mutates_args={})
+        def _nki_segsum_own(grow: torch.Tensor, perm: torch.Tensor, cont: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+            if _LNC == 2:
+                return _SS.segsum_scan_lnc2[2](grow, perm, cont, ends, US)
+            return _SS.segsum_scan(grow, perm, cont, ends, US)
+
+        def reduce_own(gall, perm, cont, ends):
+            return _nki_segsum_own(gall, perm, cont, ends)
+
+        def apply_own(table, red, loc):
+            ta = table[loc]
+            a_new = ta[:, D:] + red * red
+            t_new = ta[:, :D] - a.emb_lr * red * torch.rsqrt(a_new)
+            table.index_put_((loc,), torch.cat([t_new, a_new], 1))
+            return table
+
+        def gather_own(table, loc):
+            return table[loc][:, :D].contiguous()
+
+        c_reduce_own = comp(reduce_own)
+        c_apply_own = comp(apply_own)
+        c_gather_own = comp(gather_own)
+
+    def emb_reduce_nki(g_rows, w, perm, cont, ends):
+        return _nki_segsum((g_rows * w[:, :, None]).reshape(-1, D).contiguous(), perm, cont, ends)
+    c_reduce_n = comp(emb_reduce_nki)
+c_reduce_s = emb_reduce_sorted if os.environ.get("RECSYS_T_REDUCE", "eager") == "eager" else comp(emb_reduce_sorted)
+c_adagrad = comp(adagrad_dense)
+
+
+def small_adagrad(S, Sa, g):
+    Sa.add_(g * g)
+    S.data.sub_(a.emb_lr * g * torch.rsqrt(Sa))
+
+
+c_sada = comp(small_adagrad)
+c_opt_step = comp(opt.step)
+c_cat_grads = comp(_cat_grads) if FLAT else None
+
+
+def allreduce_grads():
+    """Dense grads: one all-reduce over a flat buffer (one collective instead of one per tensor)."""
+    if WORLD == 1:
+        return
+    if FLAT:
+        dist.all_reduce(flat_p.grad)           # loss was pre-scaled by 1/WORLD: no divide graph
+        return
+    flat = torch.cat([p.grad.reshape(-1) for p in params])
+    dist.all_reduce(flat)
+    flat.div_(WORLD)
+    o = 0
+    for p in params:
+        n = p.numel()
+        p.grad.copy_(flat[o:o + n].view_as(p.grad))
+        o += n
+
+
+PROF = {}
+_SYNC = bool(os.environ.get("RECSYS_TSYNC"))
+
+
+_STEPNO = [0]
+
+
+def _tick(name, t0):
+    if _SYNC and _STEPNO[0] >= 5:                         # skip compile steps
+        torch.neuron.synchronize() if hasattr(torch, "neuron") and a.device == "neuron" else None
+        now = time.perf_counter()
+        PROF[name] = PROF.get(name, 0.0) + (now - t0)
+        return now
+    return t0
+
+
+_PIN = os.environ.get("RECSYS_T_PIN") == "1"
+
+
+def to_dev(p):
+    if _PIN:
+        return {k: torch.from_numpy(v).pin_memory().to(DEV, non_blocking=True) for k, v in p.items() if k != "U"}
+    return {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in p.items() if k != "U"}
+
+
+_NEXT = [None]
+_H2D_AT = os.environ.get("RECSYS_T_H2D_AT", "bwd")
+
+
+_INPLACE = os.environ.get("RECSYS_T_INPLACE", "1") == "1"
+FUSED = os.environ.get("RECSYS_T_FUSED", "1" if (a.table == "sharded" and a.small_dense) else "0") == "1"   # one compiled graph per step
+if FUSED:
+    import torch.distributed._functional_collectives as _fc
+    assert SHARD and SMALL_F and FLAT, "RECSYS_T_FUSED needs --table sharded --small-dense N (fast config)"
+    _GRP = list(range(WORLD))
+    _adam_m = torch.zeros_like(flat_p)
+    _adam_v = torch.zeros_like(flat_p)
+    _adam_t = torch.zeros((), device=DEV)
+    _b1, _b2, _eps = 0.9, 0.999, 1e-8
+    _pnames = [p_ for p_ in params]
+    _BFW = os.environ.get("RECSYS_T_BFW") == "1" and TDT is not None
+    _named = [(nm, p_) for nm, p_ in tower.named_parameters() if p_.requires_grad]
+
+    def _fused_step(table, S_tab, S_acc, flatp, am, av, at, loc, inv32, w, dense, label, slocT, perm, cont, ends):
+        # 1. owned rows -> all_gather -> E [UP, D]
+        own = (table[:, :D][loc] if _HALFG else table[loc][:, :D]).contiguous()
+        E = _fc.all_gather_tensor(own, 0, _GRP)
+        with torch.enable_grad():
+            sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
+            St = S_tab.detach().requires_grad_(True)
+            pooled = EmbPool.apply(sink, E, inv32, w)
+            sp = SmallPool.apply(St, slocT)
+            if _BFW:
+                # bf16 weight copies made ONCE (one cast of the flat buffer) and the tower run without autocast;
+                # grads flow back through the single cast to the fp32 master weights
+                fb = flatp.detach().requires_grad_(True)
+                fbb = fb.to(torch.bfloat16).reshape(-1)
+                wmap, o = {}, 0
+                for p_ in _pnames:
+                    n = p_.numel(); wmap[p_] = fbb[o:o + n].view(p_.shape); o += n
+                with torch.nn.utils.stateless._reparametrize_module(tower, {nm: wmap[p_] for nm, p_ in _named}):
+                    lg = tower(sink, w, dense.to(torch.bfloat16), pooled=[pooled.to(torch.bfloat16), sp.to(torch.bfloat16)])
+                loss = bce(lg, label) * (1.0 / WORLD)
+                gs2 = torch.autograd.grad(loss, [fb, sink, St])
+                gs = None
+            else:
+                loss = fwd_loss(sink, w, dense, label, pooled, sp)
+                gs = torch.autograd.grad(loss, _pnames + [sink, St])
+        if _BFW:
+            gflat, gsink, gS = gs2[0], gs2[1], gs2[2]
+        else:
+            gS = gs[-1]
+            gsink = gs[-2]
+            gflat = _cat_grads(*gs[:-2])
+        # 2. dense grads: all_reduce (loss is pre-scaled by 1/W) + Adam (manual, same math as torch.optim.Adam)
+        gflat = _fc.all_reduce(gflat, "sum", _GRP)
+        at2 = at + 1
+        am2 = _b1 * am + (1 - _b1) * gflat
+        av2 = _b2 * av + (1 - _b2) * gflat * gflat
+        mhat = am2 / (1 - _b1 ** at2)
+        vhat = av2 / (1 - _b2 ** at2)
+        newp = flatp - a.lr * mhat / (torch.sqrt(vhat) + _eps)
+        if _INPLACE:
+            flatp.copy_(newp)
+        # 3. sparse rows: expand -> all_gather -> owner segsum -> owner Adagrad
+        gslot = expand_pooled_grad(gsink, w).reshape(-1, D).contiguous()
+        gall = _fc.all_gather_tensor(gslot, 0, _GRP)
+        red = _nki_segsum_own(gall, perm, cont, ends)
+        ta = table[loc]
+        a_new = ta[:, D:] + red * red
+        t_new = ta[:, :D] - a.emb_lr * red * torch.rsqrt(a_new)
+        table.index_put_((loc,), torch.cat([t_new, a_new], 1))
+        # 4. small dense table
+        gS = _fc.all_reduce(gS, "sum", _GRP)
+        S_acc2 = S_acc + gS * gS
+        S_new = S_tab - a.emb_lr * gS * torch.rsqrt(S_acc2)
+        if _INPLACE:
+            S_tab.copy_(S_new)
+        return loss.detach(), newp, am2, av2, at2, S_new, S_acc2
+
+    _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
+    if os.environ.get("RECSYS_T_NOGUARD") == "1" and CB:
+        # after the first compile, skip Dynamo guard evaluation on every call (shapes/dtypes never change here)
+        _c_fused_g = _c_fused
+        _FG = {"n": 0}
+
+        def _c_fused(*xs):
+            if _FG["n"] < 3:
+                _FG["n"] += 1
+                return _c_fused_g(*xs)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                return _c_fused_g(*xs)
+
+
+FPROF = {"h2d": 0.0, "call": 0.0, "copy": 0.0, "pre": 0.0, "n": 0}
+
+
+def step_fused(p, t=None, p_next=None):
+    global _adam_m, _adam_v, _adam_t, S_acc
+    _a = time.perf_counter()
+    if t is None:
+        t = to_dev(p)
+    if os.environ.get("RECSYS_T_SYNCPRE") == "1":
+        torch.neuron.synchronize()
+        FPROF["sync"] = FPROF.get("sync", 0.0) + (time.perf_counter() - _a if _STEPNO[0] >= 20 else 0.0)
+    _b = time.perf_counter()
+    if p_next is not None and _INPLACE:     # next batch's H2D BEFORE the step is queued (no blocking point after)
+        _NEXT[0] = to_dev(p_next)
+    loss, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused(
+        table, S_tab.detach(), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],
+        t["dense"], t["label"], t["slocT"], t["perm"], t["cont"], t["ends"])
+    _c = time.perf_counter()
+    if not _INPLACE:
+        with torch.no_grad():
+            flat_p.data.copy_(newp)
+            S_tab.data.copy_(S_new)
+    _d = time.perf_counter()
+    if p_next is not None and not _INPLACE:
+        _NEXT[0] = to_dev(p_next)
+    _e = time.perf_counter()
+    if _STEPNO[0] >= 20:
+        FPROF["h2d"] += _b - _a; FPROF["call"] += _c - _b; FPROF["copy"] += _d - _c; FPROF["pre"] += _e - _d
+        FPROF["n"] += 1
+    _STEPNO[0] += 1
+    return loss
+
+
+def step(p, t=None, p_next=None):
+    global table, acc_t
+    if FUSED:
+        return step_fused(p, t, p_next)
+    t0 = time.perf_counter()
+    if t is None:
+        t = to_dev(p)
+    if not FLAT:
+        opt.zero_grad(set_to_none=True)
+    if a.emb == "dense":
+        if table.grad is not None:
+            table.grad = None
+        rows = Fn.embedding(t["fid"], table)
+        loss = c_fwd_loss(rows, t["w"], t["dense"], t["label"])
+        loss.backward()
+        allreduce_grads()
+        if WORLD > 1:
+            dist.all_reduce(table.grad)
+            table.grad.div_(WORLD)
+        with torch.no_grad():
+            nt, acc_t = c_adagrad(table.data, acc_t, table.grad)
+            table.data.copy_(nt)
+    else:
+        t0 = _tick("h2d", t0)
+        if a.emb_fwd == "nki":
+            # gather the batch-unique rows [UP, D] (compiled), then the NKI gather + pool on device; pooled is the
+            # grad-carrying input, rows.grad (per slot) comes from EmbPool.backward
+            with torch.no_grad():
+                if SHARD:   # owned rows of the batch's unique set, then all_gather -> [UP, D] in slot order
+                    own = c_gather_own(table, t["loc"])
+                    E = torch.empty(UP, D, device=DEV)
+                    dist.all_gather_into_tensor(E, own)
+                else:
+                    E = c_gather_u(table, t["uq"])
+            rows = torch.zeros(BL, len(HOT_L) * D, device=DEV).requires_grad_(True)   # grad sink: d loss / d pooled (sparse fields)
+            pooled = c_embpool(rows, E, t["inv32"], t["w"])
+            sp = SmallPool.apply(S_tab, t["slocT"]) if SMALL_F else None
+            t0 = _tick("gather", t0)
+            loss = c_fwd_loss(rows, t["w"], t["dense"], t["label"], pooled, sp)
+            if p_next is not None and _H2D_AT == "fwd":
+                _NEXT[0] = to_dev(p_next)
+        else:
+            with torch.no_grad():
+                rows = c_gather(table, t["uq"], t["inv"])
+            rows.requires_grad_(True)
+            t0 = _tick("gather", t0)
+            loss = c_fwd_loss(rows, t["w"], t["dense"], t["label"])
+        t0 = _tick("fwd", t0)
+        if FLAT:      # grads as outputs (no per-parameter accumulate graphs), one concat into the flat grad
+            gs = torch.autograd.grad(loss, params + [rows] + ([S_tab] if SMALL_F else []))
+            if SMALL_F:
+                gS = gs[-1]
+                gs = gs[:-1]
+            flat_p.grad = c_cat_grads(*gs[:-1])
+            rows.grad = gs[-1]
+            if p_next is not None and _H2D_AT == "bwd":   # next batch's H2D after the bwd is queued
+                _NEXT[0] = to_dev(p_next)
+        else:
+            loss.backward()
+        t0 = _tick("bwd", t0)
+        allreduce_grads()
+        with torch.no_grad():
+            if SHARD:
+                gslot = c_expand(rows.grad, t["w"]).reshape(-1, D).contiguous()       # [BL*PFT, D]
+                gall = torch.empty(WORLD * gslot.shape[0], D, device=DEV)
+                dist.all_gather_into_tensor(gall, gslot)                             # rank-major positions
+                t0 = _tick("emb_reduce", t0)
+                red = c_reduce_own(gall, t["perm"], t["cont"], t["ends"])            # [US, D] owner rows
+                c_apply_own(table, red, t["loc"])
+                red = None
+            elif a.segsum == "nki":
+                gslot = (c_expand(rows.grad, t["w"]) if a.emb_fwd == "nki" else rows.grad)
+                red = c_reduce_n(gslot, t["w"] if a.emb_fwd != "nki" else torch.ones_like(t["w"]), t["perm"], t["cont"], t["ends"])
+                if WORLD > 1:
+                    t0 = _tick("emb_reduce", t0)
+            elif TSEG:
+                red = c_reduce_s(rows.grad, t["w"], t["perm"], t["seg"])
+            else:
+                red = c_reduce(rows.grad, t["w"], t["inv"])
+            if SHARD:
+                red = None
+            if WORLD > 1 and red is not None:                  # same global unique set on every rank
+                dist.all_reduce(red)                           # loss pre-scaled by 1/WORLD (FLAT)
+                if not FLAT:
+                    red.div_(WORLD)
+                t0 = _tick("emb_allreduce", t0)
+            if SHARD:
+                pass
+            elif TJOINT:
+                c_apply_j(table, red, t["uq"])
+            else:
+                c_apply(table, acc_t, red, t["uq"])
+            if SMALL_F:                                        # dense small table: all-reduce + dense Adagrad
+                if WORLD > 1:
+                    dist.all_reduce(gS)
+                c_sada(S_tab, S_acc, gS)
+        t0 = _tick("emb_update", t0)
+    c_opt_step()
+    _tick("adam", t0)
+    _STEPNO[0] += 1
+    return loss.detach()
+
+
+def auc(y, p):
+    o = np.argsort(p, kind="mergesort")
+    ps, ys = p[o], y[o]
+    _, first, cnt = np.unique(ps, return_index=True, return_counts=True)
+    r = np.repeat(first + (cnt - 1) / 2.0 + 1, cnt)
+    npos = ys.sum()
+    return float((r[ys == 1].sum() - npos * (npos + 1) / 2) / (npos * (len(ys) - npos)))
+
+
+def _full_from_shards():
+    """All ranks: gather every shard's [VL, D] table rows; returns the [V + UP, D] full table on rank 0."""
+    loc = table[:VL, :D].contiguous()
+    allp = torch.empty(WORLD * VL, D, device=DEV)
+    dist.all_gather_into_tensor(allp, loc)
+    if RANK:
+        return None
+    a3 = allp.reshape(WORLD, VL, D).transpose(0, 1).reshape(WORLD * VL, D)   # row id = j*W + r
+    return torch.cat([a3[:V], torch.zeros(UP, D, device=DEV)], 0)
+
+
+def evaluate(tag):
+    full = _full_from_shards() if SHARD else None
+    if RANK:
+        return
+    ev = load(a.eval_split)
+    if a.eval_rows:
+        ev = {k: v[:a.eval_rows] for k, v in ev.items()}
+    n, EB, preds = len(ev["label"]), 8192, []
+    t0 = time.time()
+    if SMALL_F:       # training feeds pooled fields grouped [large..., small...]; same order here
+        Sfull = torch.zeros(V, D, device=DEV)
+
+        def _pred(tb, fid, w, dn):
+            r = tb[fid]
+            lp = torch.cat(pool_runs_for(r[:, LSLOTS], w[:, LSLOTS], RUNS_L), -1)
+            spp = torch.cat(pool_runs_for(r[:, SSLOTS], w[:, SSLOTS], RUNS_S), -1)
+            with torch.autocast(device_type="cpu" if a.device == "cpu" else "neuron", dtype=TDT, enabled=TDT is not None):
+                lg = tower(r, w, dn, pooled=[lp, spp])
+            return torch.sigmoid(lg.float())
+        c_pred = comp(_pred)
+    else:
+        c_pred = comp(lambda tb, fid, w, dn: torch.sigmoid(tower(tb[fid], w, dn).float()))
+    with torch.no_grad():
+        for i in range(0, n, EB):
+            cat, dn = ev["cat"][i:i + EB], ev["dense"][i:i + EB]
+            m = len(cat)
+            if m < EB:
+                cat = np.concatenate([cat, np.zeros((EB - m, FT), cat.dtype)])
+                dn = np.concatenate([dn, np.zeros((EB - m, ND), dn.dtype)])
+            w = (cat != a.pad_id).astype(np.float32) if a.pad_id >= 0 else np.ones(cat.shape, np.float32)
+            tb = full if SHARD else (table.data if isinstance(table, nn.Parameter) else (table[:, :D] if TJOINT else table))
+            if SMALL_F:
+                if i == 0:
+                    tbf = tb.clone()
+                    tbf[torch.from_numpy(_srows).to(DEV)] = S_tab.detach()
+                tb = tbf
+            pr = c_pred(tb, torch.from_numpy(fuse(cat)).to(DEV), torch.from_numpy(w).to(DEV),
+                        torch.from_numpy(dn.astype(np.float32)).to(DEV))
+            preds.append(pr.cpu().numpy()[:m])
+    p = np.concatenate(preds).astype(np.float64)
+    y = ev["label"].astype(np.float64)
+    res = {f"auc_{spec['labels'][k]}": auc(y[:, k], p[:, k]) for k in range(T)}
+    log(event="eval", tag=tag, rows=n, secs=round(time.time() - t0, 1), **res)
+
+
+steps_per_epoch = len(train["label"]) // B
+total = steps_per_epoch * a.epochs
+if a.max_steps:
+    total = min(total, a.max_steps)
+_FIXED = int(os.environ.get("RECSYS_T_FIXED", "0"))       # benchmark: reuse the first N batches (host idle)
+_LC = ProcLoader if os.environ.get("RECSYS_T_PROC", "1") == "1" else Loader
+loader = _LC(min(total, _FIXED) if _FIXED else total, np.random.default_rng(a.seed))
+t_last, last_i = time.time(), 0
+t0 = time.time()
+def _batches():
+    if not _FIXED:
+        yield from loader
+        return
+    fx = list(loader)
+    for i in range(total):
+        yield fx[i % len(fx)]
+
+
+_it = iter(_batches())
+_pn = next(_it, None)
+_tn = None
+HOST = {"wait": 0.0, "step": 0.0}
+for i in range(total):
+    p = _pn
+    _h0 = time.perf_counter()
+    _pn = next(_it, None)
+    _h1 = time.perf_counter()
+    _NEXT[0] = None
+    loss = step(p, _tn, _pn if os.environ.get("RECSYS_T_PREH2D", "1") == "1" else None)
+    _tn = _NEXT[0]
+    if i >= 20:
+        HOST["wait"] += _h1 - _h0
+        HOST["step"] += time.perf_counter() - _h1
+    if i < 3 or (i + 1) % a.log_every == 0 or i == total - 1:
+        lv = float(loss) * (WORLD if (WORLD > 1 and FLAT) else 1)
+        now = time.time()
+        ms = (now - t_last) * 1e3 / max(1, i + 1 - last_i)
+        log(event="train", step=i + 1, loss=lv, unique=int(p.get("U", 0)), ms_per_step=round(ms, 2),
+            samples_per_s=round(B / ms * 1e3))
+        t_last, last_i = now, i + 1
+wall = time.time() - t0
+if os.environ.get("RECSYS_DUMP") and RANK == 0:
+    np.savez(os.environ["RECSYS_DUMP"], *[p.detach().cpu().numpy() for p in params],
+             table=(table.data if isinstance(table, nn.Parameter) else table)[:V, :D].cpu().numpy())
+log(event="host", rank=RANK, loader_wait_ms=round(HOST["wait"] * 1e3 / max(1, total - 20), 2),
+    step_call_ms=round(HOST["step"] * 1e3 / max(1, total - 20), 2),
+    **({f"fused_{k}_ms": round(v * 1e3 / max(1, FPROF["n"]), 2) for k, v in FPROF.items() if k != "n"} if FUSED else {}))
+log(event="done", steps=total, wall_s=round(wall, 1), **({"prof_ms_per_step": {k: round(v * 1e3 / max(1, total - 5), 2) for k, v in PROF.items()}} if PROF else {}))
+evaluate("final")
+if WORLD > 1:
+    dist.barrier()            # keep every rank (and the shared compile service) alive until rank 0's eval is done
+    dist.destroy_process_group()

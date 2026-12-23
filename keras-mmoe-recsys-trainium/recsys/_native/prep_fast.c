@@ -327,3 +327,155 @@ int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32
     }
     return ov;
 }
+
+/* torch DP prep: gather rows by index, fuse + pad weights for the whole global batch, one-pass epoch-stamped dedup
+   (no owner grouping; first-seen slot order), inverse for the whole batch, and the scan plan for ONE rank's slice
+   [r0, r0+BL) only. Outputs: w_r[BL*FT], inv_r[BL*FT] (this rank), uq[UP] (pads -> pad_base + s), dense_r, label_r,
+   perm[NSCAN], cont[NSCAN], ends[UP] (empty -> NSCAN + s%128; pads in perm -> distinct rows).  Returns U (or -1 if
+   U > UP). */
+int64_t prep_torch(const int32_t *cat_all, int32_t FT, const float *dense_all, int32_t ND, const float *label_all,
+                   int32_t NT, const int64_t *ix, int64_t B, int64_t r0, int64_t BL, const int32_t *lo,
+                   const int32_t *hi, int32_t pad_id, int32_t UP, int32_t *stamp, int32_t epoch, int32_t *slotmap,
+                   int64_t pad_base, int64_t *uq, float *w_r, int32_t *inv_r, float *dense_r, float *label_r,
+                   int32_t *perm, float *cont, int32_t *ends, int32_t NSCAN, int32_t *start) {
+    int64_t U = 0;
+    for (int64_t b = 0; b < B; b++) {
+        if (b + 8 < B) __builtin_prefetch(cat_all + ix[b + 8] * FT, 0, 0);
+        const int32_t *c = cat_all + ix[b] * FT;
+        int in_r = (b >= r0 && b < r0 + BL);
+        int64_t lb = b - r0;
+        if (in_r) {
+            memcpy(dense_r + lb * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+            memcpy(label_r + lb * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+        }
+        for (int32_t s = 0; s < FT; s++) {
+            int32_t raw = c[s];
+            int64_t v = (int64_t)raw + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            int32_t id = (int32_t)v;
+            if (stamp[id] != epoch) {
+                stamp[id] = epoch;
+                if (U >= UP) return -1;
+                slotmap[id] = (int32_t)U;
+                uq[U] = id;
+                U++;
+            }
+            if (in_r) {
+                inv_r[lb * FT + s] = slotmap[id];
+                w_r[lb * FT + s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+            }
+        }
+    }
+    for (int64_t s = U; s < UP; s++) uq[s] = pad_base + s;
+    int64_t nl = BL * FT;
+    scan_plan(inv_r, nl, UP, perm, cont, ends, start);
+    for (int64_t j = nl; j < NSCAN; j++) { perm[j] = (int32_t)(j % nl); cont[j] = 0.0f; }
+    for (int32_t k = 0; k < UP; k++) if (ends[k] >= nl) ends[k] = NSCAN + (k % 128);
+    return U;
+}
+
+/* prep_torch2: as prep_torch, but the sparse path only covers the FT columns cols[] of the FTA-wide rows, and the
+   NS small-field columns scols[] go to slocT [NS, BL] (fp16 bits via tab) for this rank. */
+int64_t prep_torch2(const int32_t *cat_all, int32_t FTA, const int32_t *cols, int32_t FT,
+                   const int32_t *scols, int32_t NS, const int32_t *svoc, const uint16_t *tab, uint16_t *slocT, const float *dense_all, int32_t ND, const float *label_all,
+                   int32_t NT, const int64_t *ix, int64_t B, int64_t r0, int64_t BL, const int32_t *lo,
+                   const int32_t *hi, int32_t pad_id, int32_t UP, int32_t *stamp, int32_t epoch, int32_t *slotmap,
+                   int64_t pad_base, int64_t *uq, float *w_r, int32_t *inv_r, float *dense_r, float *label_r,
+                   int32_t *perm, float *cont, int32_t *ends, int32_t NSCAN, int32_t *start) {
+    int64_t U = 0;
+    for (int64_t b = 0; b < B; b++) {
+        if (b + 8 < B) __builtin_prefetch(cat_all + ix[b + 8] * FTA, 0, 0);
+        const int32_t *c = cat_all + ix[b] * FTA;
+        int in_r = (b >= r0 && b < r0 + BL);
+        int64_t lb = b - r0;
+        if (in_r) {
+            memcpy(dense_r + lb * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+            memcpy(label_r + lb * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+            for (int32_t k = 0; k < NS; k++) {              /* small fields: local id (clip) or -1 for pad, fp16 */
+                int32_t raw = c[scols[k]];
+                int32_t v = (pad_id >= 0 && raw == pad_id) ? -1 : (raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw));
+                slocT[(int64_t)k * BL + lb] = tab[v + 1];
+            }
+        }
+        for (int32_t s = 0; s < FT; s++) {
+            int32_t raw = c[cols[s]];
+            int64_t v = (int64_t)raw + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            int32_t id = (int32_t)v;
+            if (stamp[id] != epoch) {
+                stamp[id] = epoch;
+                if (U >= UP) return -1;
+                slotmap[id] = (int32_t)U;
+                uq[U] = id;
+                U++;
+            }
+            if (in_r) {
+                inv_r[lb * FT + s] = slotmap[id];
+                w_r[lb * FT + s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+            }
+        }
+    }
+    for (int64_t s = U; s < UP; s++) uq[s] = pad_base + s;
+    int64_t nl = BL * FT;
+    scan_plan(inv_r, nl, UP, perm, cont, ends, start);
+    for (int64_t j = nl; j < NSCAN; j++) { perm[j] = (int32_t)(j % nl); cont[j] = 0.0f; }
+    for (int32_t k = 0; k < UP; k++) if (ends[k] >= nl) ends[k] = NSCAN + (k % 128);
+    return U;
+}
+
+/* prep_torch3 (sharded table): owner-grouped global dedup (id % W -> slots [c*us, (c+1)*us), first-seen order),
+   global inverse inv_g[B*FT] (rank-major positions = all_gather order), this rank's w_r / inv_r / dense / label /
+   slocT. Returns U, or -1 on owner-group overflow. Owner segsum plan: call owner_plan(inv_g, ...) after. */
+int64_t prep_torch3(const int32_t *cat_all, int32_t FTA, const int32_t *cols, int32_t FT,
+                    const int32_t *scols, int32_t NS, const int32_t *svoc, const uint16_t *tab, uint16_t *slocT,
+                    const float *dense_all, int32_t ND, const float *label_all, int32_t NT,
+                    const int64_t *ix, int64_t B, int64_t r0, int64_t BL, const int32_t *lo, const int32_t *hi,
+                    int32_t pad_id, int32_t W, int32_t UP, int32_t *stamp, int32_t epoch, int32_t *slotmap,
+                    int64_t pad_base, int64_t *uq, float *w_r, int32_t *inv_r, int32_t *inv_g,
+                    float *dense_r, float *label_r) {
+    int32_t us = UP / W;
+    int32_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for (int32_t s = 0; s < UP; s++) uq[s] = pad_base + s;
+    int64_t U = 0;
+    for (int64_t b = 0; b < B; b++) {
+        if (b + 8 < B) __builtin_prefetch(cat_all + ix[b + 8] * FTA, 0, 0);
+        const int32_t *c = cat_all + ix[b] * FTA;
+        int in_r = (b >= r0 && b < r0 + BL);
+        int64_t lb = b - r0;
+        if (in_r) {
+            memcpy(dense_r + lb * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+            memcpy(label_r + lb * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+            for (int32_t k = 0; k < NS; k++) {
+                int32_t raw = c[scols[k]];
+                int32_t v = (pad_id >= 0 && raw == pad_id) ? -1 : (raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw));
+                slocT[(int64_t)k * BL + lb] = tab[v + 1];
+            }
+        }
+        for (int32_t s = 0; s < FT; s++) {
+            int32_t raw = c[cols[s]];
+            int64_t v = (int64_t)raw + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            int32_t id = (int32_t)v;
+            if (stamp[id] != epoch) {
+                stamp[id] = epoch;
+                int32_t cg = id % W;
+                int32_t k = cnt[cg]++;
+                if (k >= us) return -1;
+                slotmap[id] = cg * us + k;
+                uq[cg * us + k] = id;
+                U++;
+            }
+            int32_t sl = slotmap[id];
+            inv_g[b * FT + s] = sl;
+            if (in_r) {
+                inv_r[lb * FT + s] = sl;
+                w_r[lb * FT + s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+            }
+        }
+    }
+    return U;
+}
