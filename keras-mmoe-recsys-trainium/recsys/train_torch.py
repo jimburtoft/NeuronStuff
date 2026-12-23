@@ -831,6 +831,8 @@ _MIXBF = os.environ.get("RECSYS_T_MIXBF", "1") == "1"
 _FUSE1 = os.environ.get("RECSYS_T_FUSE1") == "1"
 _L0SPLIT = os.environ.get("RECSYS_T_L0SPLIT", "1") == "1"
 _HALFG = os.environ.get("RECSYS_T_HALFG") == "1"
+_REUSE_OWN = os.environ.get("RECSYS_T_REUSE", "1") == "1"
+_SPFIRST = os.environ.get("RECSYS_T_SPFIRST") == "1"
 
 
 class TorchTower(nn.Module):
@@ -1354,13 +1356,18 @@ if FUSED:
 
     def _fused_step(table, S_tab, S_acc, flatp, am, av, at, loc, inv32, w, dense, label, slocT, perm, cont, ends):
         # 1. owned rows -> all_gather -> E [UP, D]
-        own = (table[:, :D][loc] if _HALFG else table[loc][:, :D]).contiguous()
+        ta_own = table[loc]                                       # [US, 2D] owned rows (reused by the update)
+        own = (table[:, :D][loc] if _HALFG else ta_own[:, :D]).contiguous()
         E = _fc.all_gather_tensor(own, 0, _GRP)
         with torch.enable_grad():
             sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
             St = S_tab.detach().requires_grad_(True)
-            pooled = EmbPool.apply(sink, E, inv32, w)
-            sp = SmallPool.apply(St, slocT)
+            if _SPFIRST:
+                sp = SmallPool.apply(St, slocT)
+                pooled = EmbPool.apply(sink, E, inv32, w)
+            else:
+                pooled = EmbPool.apply(sink, E, inv32, w)
+                sp = SmallPool.apply(St, slocT)
             if _BFW:
                 # bf16 weight copies made ONCE (one cast of the flat buffer) and the tower run without autocast;
                 # grads flow back through the single cast to the fp32 master weights
@@ -1397,7 +1404,7 @@ if FUSED:
         gslot = expand_pooled_grad(gsink, w).reshape(-1, D).contiguous()
         gall = _fc.all_gather_tensor(gslot, 0, _GRP)
         red = _nki_segsum_own(gall, perm, cont, ends)
-        ta = table[loc]
+        ta = ta_own if _REUSE_OWN else table[loc]
         a_new = ta[:, D:] + red * red
         t_new = ta[:, :D] - a.emb_lr * red * torch.rsqrt(a_new)
         table.index_put_((loc,), torch.cat([t_new, a_new], 1))

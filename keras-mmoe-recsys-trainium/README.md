@@ -142,7 +142,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs, 3 seeds | 15.7 ms | **6.3M samples/s** | 0.7310-0.7313 | 0.7537-0.7541 | 0.902-0.907 |
+| PyTorch path, 3 epochs, 3 seeds | 15.5 ms | **6.35M samples/s** | 0.7310-0.7313 | 0.7537-0.7541 | 0.902-0.907 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
