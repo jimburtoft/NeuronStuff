@@ -957,6 +957,14 @@ class TorchTower(nn.Module):
             return x_
         ex = torch.stack([seq(x, e) for e in self.experts], 1)              # [B, E, U2] bf16
         outs = []
+        if _GATES1:     # all task gates as ONE matmul [H, T*E] (standalone tower 8.79 -> 8.36 ms)
+            Tn, En = len(self.gates), ex.shape[1]
+            Wg = torch.cat([g.weight for g in self.gates], 0).to(bf)
+            bg = torch.cat([g.bias for g in self.gates], 0).to(bf)
+            gall = torch.softmax(torch.nn.functional.linear(x, Wg, bg).float().reshape(-1, Tn, En), -1).to(bf)
+            for t, tw in enumerate(self.towers):
+                outs.append(seq((gall[:, t].unsqueeze(-1) * ex).sum(1), tw))
+            return torch.cat(outs, -1)
         for g, tw in zip(self.gates, self.towers):
             gt = torch.softmax(L(x, g).float(), -1).to(bf)
             mt = (gt.unsqueeze(-1) * ex).sum(1)
@@ -979,6 +987,7 @@ class _ReluSaveOut(torch.autograd.Function):
         return torch.where(y > 0, g, torch.zeros((), dtype=g.dtype, device=g.device))
 
 
+_GATES1 = os.environ.get("RECSYS_T_GATES1", "1") == "1"
 _relu_t = _ReluSaveOut.apply if os.environ.get("RECSYS_T_RELU", "saveout") == "saveout" else torch.relu
 
 
