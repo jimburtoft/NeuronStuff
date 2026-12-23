@@ -449,6 +449,7 @@ if SHARE:
     os.makedirs(_SHM_DIR, exist_ok=True)
 
 
+_SLOC_RM = os.environ.get("RECSYS_T_SLOCRM", "1") == "1"   # small ids row-major int16; transposed on device
 SHM = os.environ.get("RECSYS_T_SHM", "1") == "1" and WORLD > 1 and a.table == "sharded"   # rank 0 preps all ranks once
 _SHM_SLOTS = 8
 
@@ -456,8 +457,9 @@ _SHM_SLOTS = 8
 def _slice_spec():
     """(name, shape, dtype) of each per-rank array produced by prep_torch4 for ONE rank."""
     NS = len(SSLOTS) if SMALL_F else 0
+    sl = ("sloc", (BL, NS), np.int16) if _SLOC_RM else ("slocT", (NS, BL), np.float16)
     return [("w", (BL, PFT), np.float32), ("inv32", (BL, PFT), np.int32), ("dense", (BL, ND), np.float32),
-            ("label", (BL, T), np.float32), ("slocT", (NS, BL), np.float16), ("uq", (UP,), np.int64),
+            ("label", (BL, T), np.float32), sl, ("uq", (UP,), np.int64),
             ("perm", (OWN_CAP,), np.int32), ("cont", (OWN_CAP,), np.float32), ("ends", (US,), np.int32),
             ("loc", (US,), np.int64), ("U", (1,), np.int64)]
 
@@ -472,6 +474,8 @@ def _prep_all4(ix):
         if "pt4" not in _CL:
             lib.prep_torch4.argtypes = lib.prep_torch3.argtypes
             lib.prep_torch4.restype = ctypes.c_int64
+            lib.prep_torch5.argtypes = lib.prep_torch3.argtypes
+            lib.prep_torch5.restype = ctypes.c_int64
             _CL["pt4"] = True
     tl = _TLS.__dict__
     if "stamp" not in tl:
@@ -483,8 +487,9 @@ def _prep_all4(ix):
     o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec()}
     invg = np.empty(B * PFT, np.int32)
     uq = np.empty(UP, np.int64)
-    U = lib.prep_torch4(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
-                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, o["slocT"].ctypes.data,
+    _fn = lib.prep_torch5 if _SLOC_RM else lib.prep_torch4
+    U = _fn(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
+                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, (o["sloc"] if _SLOC_RM else o["slocT"]).ctypes.data,
                         _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T, ix64.ctypes.data, B,
                         0, BL, _CL["lo_l"].ctypes.data, _CL["hi_l"].ctypes.data, int(a.pad_id), WORLD, UP,
                         tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V), uq.ctypes.data,
@@ -538,8 +543,21 @@ class ShmLoader:
         if RANK == 0:
             self.next, self.lock = 0, threading.Lock()
             self.cv = threading.Condition()
-            for _ in range(a.workers):
-                threading.Thread(target=self.work, daemon=True).start()
+            if os.environ.get("RECSYS_T_SHMPROC", "0") == "1":   # measured: no gain (15.6-16.1 vs 15.2 ms)
+                # producer threads in a forked child process: rank 0's dispatch thread does not share their GIL
+                import multiprocessing as _mp
+                self.proc = _mp.get_context("fork").Process(target=self._producer_main, daemon=True)
+                self.proc.start()
+            else:
+                for _ in range(a.workers):
+                    threading.Thread(target=self.work, daemon=True).start()
+
+    def _producer_main(self):
+        ts = [threading.Thread(target=self.work, daemon=True) for _ in range(a.workers)]
+        for t_ in ts:
+            t_.start()
+        for t_ in ts:
+            t_.join()
 
     def _view(self, slot, r, k):
         o, sh, dt = self.offs[k]
@@ -1355,6 +1373,8 @@ if FUSED:
     _named = [(nm, p_) for nm, p_ in tower.named_parameters() if p_.requires_grad]
 
     def _fused_step(table, S_tab, S_acc, flatp, am, av, at, loc, inv32, w, dense, label, slocT, perm, cont, ends):
+        if slocT.dtype == torch.int16:                         # row-major [BL, NS] int16 -> [NS, BL] fp16
+            slocT = slocT.t().contiguous().to(torch.float16)
         # 1. owned rows -> all_gather -> E [UP, D]
         ta_own = table[loc]                                       # [US, 2D] owned rows (reused by the update)
         own = (table[:, :D][loc] if _HALFG else ta_own[:, :D]).contiguous()
@@ -1416,6 +1436,17 @@ if FUSED:
             S_tab.copy_(S_new)
         return loss.detach(), newp, am2, av2, at2, S_new, S_acc2
 
+    if os.environ.get("RECSYS_T_DYNCFG") == "1":
+        import torch._dynamo as _dyn
+        _dyn.config.guard_nn_modules = False          # module attributes are not guarded (constant model)
+        try:
+            _dyn.config.skip_tensor_guards_with_matching_dict_tags = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            torch._C._dynamo.eval_frame._set_lru_cache(False)   # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            pass
     _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
     if os.environ.get("RECSYS_T_NOGUARD") == "1" and CB:
         # after the first compile, skip Dynamo guard evaluation on every call (shapes/dtypes never change here)
@@ -1450,11 +1481,16 @@ def step_fused(p, t=None, p_next=None):
     _b = time.perf_counter()
     if p_next is not None and _INPLACE and _H2D_THREAD:
         _NEXT[0] = _H2D_POOL.submit(to_dev, p_next)          # next batch's H2D on a side thread (a Future)
-    elif p_next is not None and _INPLACE:   # next batch's H2D BEFORE the step is queued (no blocking point after)
+    elif p_next is not None and _INPLACE and _H2D_AT != "after":   # next batch's H2D BEFORE the step is queued
+        _q0 = time.perf_counter()
         _NEXT[0] = to_dev(p_next)
+        if _STEPNO[0] >= 20:
+            FPROF["todev"] = FPROF.get("todev", 0.0) + time.perf_counter() - _q0
     loss, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused(
         table, S_tab.detach(), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],
-        t["dense"], t["label"], t["slocT"], t["perm"], t["cont"], t["ends"])
+        t["dense"], t["label"], t["slocT"] if "slocT" in t else t["sloc"], t["perm"], t["cont"], t["ends"])
+    if p_next is not None and _INPLACE and _H2D_AT == "after" and not _H2D_THREAD:
+        _NEXT[0] = to_dev(p_next)
     _c = time.perf_counter()
     if not _INPLACE:
         with torch.no_grad():
@@ -1663,7 +1699,34 @@ _it = iter(_batches())
 _pn = next(_it, None)
 _tn = None
 HOST = {"wait": 0.0, "step": 0.0}
+_AHEAD = int(os.environ.get("RECSYS_T_AHEAD", "1"))     # H2D issued this many steps ahead (2 = double buffer)
+if FUSED and _AHEAD == 2:
+    import collections as _col
+    _dq = _col.deque()                                     # (p, device tensors) already issued
+    for _ in range(2):
+        _pp = next(_it, None)
+        if _pp is not None:
+            _dq.append((_pp, to_dev(_pp)))
 for i in range(total):
+    if FUSED and _AHEAD == 2:
+        _h0 = time.perf_counter()
+        p, tdev = _dq.popleft()
+        _pp = next(_it, None)                              # batch i+2 (host)
+        _h1 = time.perf_counter()
+        loss = step_fused(p, tdev, None)
+        if _pp is not None:                                # issue i+2's H2D right after step i is queued
+            _dq.append((_pp, to_dev(_pp)))
+        if i >= 20:
+            HOST["wait"] += _h1 - _h0
+            HOST["step"] += time.perf_counter() - _h1
+        if i < 3 or (i + 1) % a.log_every == 0 or i == total - 1:
+            lv = float(loss) * (WORLD if (WORLD > 1 and FLAT) else 1)
+            now = time.time()
+            ms = (now - t_last) * 1e3 / max(1, i + 1 - last_i)
+            log(event="train", step=i + 1, loss=lv, unique=int(p.get("U", 0)), ms_per_step=round(ms, 2),
+                samples_per_s=round(B / ms * 1e3))
+            t_last, last_i = now, i + 1
+        continue
     p = _pn
     _h0 = time.perf_counter()
     _pn = next(_it, None)
