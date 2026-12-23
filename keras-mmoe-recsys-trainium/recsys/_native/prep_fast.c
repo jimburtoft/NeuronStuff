@@ -644,3 +644,73 @@ int64_t prep_torch5(const int32_t *cat_all, int32_t FTA, const int32_t *cols, in
     }
     return U;
 }
+
+
+/* prep_torch6 = prep_torch5 split in two phases so the per-sample work runs on several threads:
+   phase A (serial): global dedup -> inv_g, uq  (stamp/slotmap; first-seen owner-grouped slots)
+   phase B (OpenMP over samples): per-rank w, inv (copy of inv_g), dense, label, small ids row-major int16. */
+int64_t prep_torch6(const int32_t *cat_all, int32_t FTA, const int32_t *cols, int32_t FT,
+                    const int32_t *scols, int32_t NS, const int32_t *svoc, const uint16_t *tab, uint16_t *sloc_out,
+                    const float *dense_all, int32_t ND, const float *label_all, int32_t NT,
+                    const int64_t *ix, int64_t B, int64_t r0, int64_t BL, const int32_t *lo, const int32_t *hi,
+                    int32_t pad_id, int32_t W, int32_t UP, int32_t *stamp, int32_t epoch, int32_t *slotmap,
+                    int64_t pad_base, int64_t *uq, float *w_r, int32_t *inv_r, int32_t *inv_g,
+                    float *dense_r, float *label_r) {
+    int32_t us = UP / W;
+    int32_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for (int32_t s = 0; s < UP; s++) uq[s] = pad_base + s;
+    int64_t U = 0;
+    const int PD = 8;
+    for (int64_t b = 0; b < B; b++) {
+        if (b + 2 * PD < B) __builtin_prefetch(cat_all + ix[b + 2 * PD] * FTA, 0, 0);
+        if (b + PD < B) {
+            const int32_t *cn = cat_all + ix[b + PD] * FTA;
+            for (int32_t s = 0; s < FT; s++) {
+                int64_t v = (int64_t)cn[cols[s]] + lo[s];
+                if (v < lo[s]) v = lo[s];
+                if (v > hi[s]) v = hi[s];
+                __builtin_prefetch(&stamp[v], 1, 0);
+                __builtin_prefetch(&slotmap[v], 1, 0);
+            }
+        }
+        const int32_t *c = cat_all + ix[b] * FTA;
+        for (int32_t s = 0; s < FT; s++) {
+            int64_t v = (int64_t)c[cols[s]] + lo[s];
+            if (v < lo[s]) v = lo[s];
+            if (v > hi[s]) v = hi[s];
+            int32_t id = (int32_t)v;
+            if (stamp[id] != epoch) {
+                stamp[id] = epoch;
+                int32_t cg = id % W;
+                int32_t k = cnt[cg]++;
+                if (k >= us) return -1;
+                slotmap[id] = cg * us + k;
+                uq[cg * us + k] = id;
+                U++;
+            }
+            inv_g[b * FT + s] = slotmap[id];
+        }
+    }
+    #pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < B; b++) {
+        const int32_t *c = cat_all + ix[b] * FTA;
+        int64_t rr = b / BL, lb = b - rr * BL;
+        memcpy(dense_r + (rr * BL + lb) * ND, dense_all + ix[b] * ND, sizeof(float) * ND);
+        memcpy(label_r + (rr * BL + lb) * NT, label_all + ix[b] * NT, sizeof(float) * NT);
+        int16_t *srow = (int16_t *)sloc_out + (rr * BL + lb) * NS;
+        for (int32_t k = 0; k < NS; k++) {
+            int32_t raw = c[scols[k]];
+            int32_t v = (pad_id >= 0 && raw == pad_id) ? -1 : (raw < 0 ? 0 : (raw > svoc[k] - 1 ? svoc[k] - 1 : raw));
+            srow[k] = (int16_t)v;
+        }
+        float *ww = w_r + (rr * BL + lb) * FT;
+        int32_t *iv = inv_r + (rr * BL + lb) * FT;
+        for (int32_t s = 0; s < FT; s++) {
+            int32_t raw = c[cols[s]];
+            ww[s] = (pad_id >= 0 && raw == pad_id) ? 0.0f : 1.0f;
+            iv[s] = inv_g[b * FT + s];
+        }
+    }
+    return U;
+}

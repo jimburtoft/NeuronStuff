@@ -197,7 +197,8 @@ def _clib_locked():
         so = os.path.join(tempfile.gettempdir(), f"recsys_prep_fast_t_{os.getuid()}.so")
         if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
             tmp = f"{so}.{os.getpid()}.tmp"              # per-process temp name: ranks compile concurrently
-            subprocess.run(["cc", "-O3", "-shared", "-fPIC", "-o", tmp, src], check=True, capture_output=True)
+            flags = ["-fopenmp"] if os.environ.get("RECSYS_T_PREP6") == "1" else []
+            subprocess.run(["cc", "-O3", *flags, "-shared", "-fPIC", "-o", tmp, src], check=True, capture_output=True)
             os.replace(tmp, so)
         lib = ctypes.CDLL(so)
         lib.prep_all.argtypes = ([ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
@@ -449,6 +450,7 @@ if SHARE:
     os.makedirs(_SHM_DIR, exist_ok=True)
 
 
+_PREP6 = os.environ.get("RECSYS_T_PREP6", "0") == "1"      # OpenMP per-sample phase (measured: no gain)
 _SLOC_RM = os.environ.get("RECSYS_T_SLOCRM", "1") == "1"   # small ids row-major int16; transposed on device
 SHM = os.environ.get("RECSYS_T_SHM", "1") == "1" and WORLD > 1 and a.table == "sharded"   # rank 0 preps all ranks once
 _SHM_SLOTS = 8
@@ -476,6 +478,8 @@ def _prep_all4(ix):
             lib.prep_torch4.restype = ctypes.c_int64
             lib.prep_torch5.argtypes = lib.prep_torch3.argtypes
             lib.prep_torch5.restype = ctypes.c_int64
+            lib.prep_torch6.argtypes = lib.prep_torch3.argtypes
+            lib.prep_torch6.restype = ctypes.c_int64
             _CL["pt4"] = True
     tl = _TLS.__dict__
     if "stamp" not in tl:
@@ -487,7 +491,7 @@ def _prep_all4(ix):
     o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec()}
     invg = np.empty(B * PFT, np.int32)
     uq = np.empty(UP, np.int64)
-    _fn = lib.prep_torch5 if _SLOC_RM else lib.prep_torch4
+    _fn = (lib.prep_torch6 if _PREP6 else lib.prep_torch5) if _SLOC_RM else lib.prep_torch4
     U = _fn(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
                         _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, (o["sloc"] if _SLOC_RM else o["slocT"]).ctypes.data,
                         _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T, ix64.ctypes.data, B,
@@ -1389,8 +1393,12 @@ if FUSED:
         own = (table[:, :D][loc] if _HALFG else ta_own[:, :D]).contiguous()
         E = _fc.all_gather_tensor(own, 0, _GRP)
         with torch.enable_grad():
-            sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
-            St = S_tab.detach().requires_grad_(True)
+            if _LEAVES:     # persistent leaf tensors (no per-step zeros / copy NEFFs); values unused / = S_tab
+                sink = _SINK
+                St = S_tab
+            else:
+                sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
+                St = S_tab.detach().requires_grad_(True)
             if _SPFIRST:
                 sp = SmallPool.apply(St, slocT)
                 pooled = EmbPool.apply(sink, E, inv32, w)
@@ -1442,7 +1450,8 @@ if FUSED:
         S_acc2 = S_acc + gS * gS
         S_new = S_tab - a.emb_lr * gS * torch.rsqrt(S_acc2)
         if _INPLACE:
-            S_tab.copy_(S_new)
+            with torch.no_grad():
+                S_tab.copy_(S_new)
         return loss.detach(), newp, am2, av2, at2, S_new, S_acc2
 
     if os.environ.get("RECSYS_T_DYNCFG") == "1":
@@ -1456,6 +1465,10 @@ if FUSED:
             torch._C._dynamo.eval_frame._set_lru_cache(False)   # noqa: SLF001
         except Exception:  # noqa: BLE001
             pass
+    _LEAVES = os.environ.get("RECSYS_T_LEAVES", "1") == "1"
+    if _LEAVES:
+        _SINK = torch.zeros(BL, len(HOT_L) * D, device=DEV, requires_grad=True)
+        _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
     _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
     if os.environ.get("RECSYS_T_NOGUARD") == "1" and CB:
         # after the first compile, skip Dynamo guard evaluation on every call (shapes/dtypes never change here)
@@ -1496,7 +1509,7 @@ def step_fused(p, t=None, p_next=None):
         if _STEPNO[0] >= 20:
             FPROF["todev"] = FPROF.get("todev", 0.0) + time.perf_counter() - _q0
     loss, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused(
-        table, S_tab.detach(), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],
+        table, (_S_LEAF if _LEAVES else S_tab.detach()), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],
         t["dense"], t["label"], t["slocT"] if "slocT" in t else t["sloc"], t["perm"], t["cont"], t["ends"])
     if p_next is not None and _INPLACE and _H2D_AT == "after" and not _H2D_THREAD:
         _NEXT[0] = to_dev(p_next)
@@ -1673,7 +1686,7 @@ def evaluate(tag):
             if SMALL_F:
                 if i == 0:
                     tbf = tb.clone()
-                    tbf[torch.from_numpy(_srows).to(DEV)] = S_tab.detach()
+                    tbf[torch.from_numpy(_srows).to(DEV)] = (_S_LEAF if (FUSED and _LEAVES) else S_tab).detach()
                 tb = tbf
             pr = c_pred(tb, torch.from_numpy(fuse(cat)).to(DEV), torch.from_numpy(w).to(DEV),
                         torch.from_numpy(dn.astype(np.float32)).to(DEV))
