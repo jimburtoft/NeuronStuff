@@ -66,6 +66,8 @@ RANK = int(os.environ.get("RANK", "0"))
 if WORLD > 1:     # 4 ranks share a 12-vCPU host: keep torch's CPU thread pools small (measured -0.5 ms/step)
     os.environ.setdefault("OMP_NUM_THREADS", "2")
     os.environ.setdefault("MKL_NUM_THREADS", "2")
+# NRT completion threads busy-poll by default; off saves host CPU for dispatch (measured 14.63 -> 14.14 ms/step)
+os.environ.setdefault("NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION", "0")
 os.environ["KERAS_BACKEND"] = "torch"                # model.py imports keras; torch backend either way
 os.environ["KERAS_TORCH_DEVICE"] = "cpu"               # build on CPU (Neuron rejects seeded torch.Generator), move after
 import torch  # noqa: E402
@@ -510,6 +512,78 @@ def _prep_all4(ix):
     return o
 
 
+class PrecompLoader:
+    """Option B: prep every batch of the run ONCE, before training, into a memory-mapped file per rank
+    (/dev/shm by default); training only copies its slice -> no prep threads compete with dispatch during training.
+    Rank 0 runs RECSYS_T_PRECOMP_PROCS producer processes over the batch list; others wait on a done flag."""
+
+    def __init__(self, steps, rng):
+        import multiprocessing as _mp
+        n = len(train["label"]); nb = n // B
+        order = rng.permutation(n)[:nb * B]
+        self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        self.steps = steps
+        spec = _slice_spec()
+        self.offs, o = {}, 0
+        for k, sh, dt in spec:
+            nbytes = int(np.prod(sh)) * np.dtype(dt).itemsize
+            self.offs[k] = (o, sh, dt); o += (nbytes + 63) // 64 * 64
+        self.per_rank = o
+        self.nuniq = min(steps, len(self.idx))                 # distinct batches (epochs reuse the same shuffle)
+        d = os.environ.get("RECSYS_T_PRECOMP_DIR", "/dev/shm")
+        tag = os.environ.get("MASTER_PORT", "0")
+        self.paths = [f"{d}/recsys_pre_{tag}_r{r}.bin" for r in range(WORLD)]
+        flag = f"{d}/recsys_pre_{tag}.done"
+        t0 = time.time()
+        if RANK == 0:
+            for pth in self.paths + [flag]:
+                if os.path.exists(pth):
+                    os.remove(pth)
+            for pth in self.paths:
+                with open(pth, "wb") as f:
+                    f.truncate(self.per_rank * self.nuniq)
+            npc = int(os.environ.get("RECSYS_T_PRECOMP_PROCS", "8"))
+            ps = [_mp.get_context("fork").Process(target=self._fill, args=(j, npc)) for j in range(npc)]
+            for pr in ps:
+                pr.start()
+            for pr in ps:
+                pr.join()
+            open(flag, "w").close()
+        dist.barrier()
+        self.mm = np.memmap(self.paths[RANK], dtype=np.uint8, mode="r", shape=(self.per_rank * self.nuniq,))
+        log(event="precomp", batches=self.nuniq, MB_per_rank=round(self.per_rank * self.nuniq / 1e6), secs=round(time.time() - t0, 1))
+
+    def _fill(self, j, n):
+        mms = [np.memmap(pth, dtype=np.uint8, mode="r+", shape=(self.per_rank * self.nuniq,)) for pth in self.paths]
+        for i in range(j, self.nuniq, n):
+            o = _prep_all4(self.idx[i])
+            for r in range(WORLD):
+                for k, (off, sh, dt) in self.offs.items():
+                    base = i * self.per_rank + off
+                    np.ndarray(sh, dt, mms[r], base)[...] = o[k][r]
+        for m in mms:
+            m.flush()
+
+    def __iter__(self):
+        zc = os.environ.get("RECSYS_T_PRECOMP_ZC", "1") == "1"   # immutable after the fill: zero-copy views are safe
+        for i in range(self.steps):
+            j = i % self.nuniq
+            p = {k: np.ndarray(sh, dt, self.mm, j * self.per_rank + off) for k, (off, sh, dt) in self.offs.items()}
+            if not zc:
+                p = {k: v.copy() for k, v in p.items()}
+            p["U"] = int(p["U"][0])
+            yield p
+
+    def device_batches(self):
+        """Every distinct batch uploaded to device ONCE (all epochs reuse them): no per-step H2D at all."""
+        out = []
+        for j in range(self.nuniq):
+            h = {k: np.ndarray(sh, dt, self.mm, j * self.per_rank + off) for k, (off, sh, dt) in self.offs.items()}
+            d = {k: torch.from_numpy(np.ascontiguousarray(v)).to(DEV) for k, v in h.items() if k != "U"}
+            out.append((int(h["U"][0]), d))
+        return out
+
+
 class ShmLoader:
     """Rank 0 runs the prep (worker threads, prep_torch4 = all ranks in one pass) and writes each rank's slice into a
     ring of shared-memory slots; ranks 1..W-1 read theirs. Per-slot seq numbers / acks in a small control array."""
@@ -547,7 +621,16 @@ class ShmLoader:
         if RANK == 0:
             self.next, self.lock = 0, threading.Lock()
             self.cv = threading.Condition()
-            if os.environ.get("RECSYS_T_SHMPROC", "0") == "1":   # measured: no gain (15.6-16.1 vs 15.2 ms)
+            _np = int(os.environ.get("RECSYS_T_NPROD", "0"))
+            if _np > 0:
+                # N single-threaded producer PROCESSES (fork), producer j makes batches i % N == j; optionally pinned
+                # to the cores after the W dispatch threads (RECSYS_T_PRODPIN=1)
+                import multiprocessing as _mp
+                self.procs = [_mp.get_context("fork").Process(target=self._producer_j, args=(j, _np), daemon=True)
+                              for j in range(_np)]
+                for pr in self.procs:
+                    pr.start()
+            elif os.environ.get("RECSYS_T_SHMPROC", "0") == "1":   # measured: no gain (15.6-16.1 vs 15.2 ms)
                 # producer threads in a forked child process: rank 0's dispatch thread does not share their GIL
                 import multiprocessing as _mp
                 self.proc = _mp.get_context("fork").Process(target=self._producer_main, daemon=True)
@@ -555,6 +638,27 @@ class ShmLoader:
             else:
                 for _ in range(a.workers):
                     threading.Thread(target=self.work, daemon=True).start()
+
+    def _producer_j(self, j, n):
+        if os.environ.get("RECSYS_T_PRODPIN", "1") == "1":
+            ncpu = os.cpu_count()
+            free = list(range(WORLD, ncpu))
+            try:
+                os.sched_setaffinity(0, set(free))
+            except Exception:  # noqa: BLE001
+                pass
+        for i in range(j, self.steps, n):
+            self._make(i)
+
+    def _make(self, i):
+        slot = i % _SHM_SLOTS
+        while int(self.ack.min()) < i - _SHM_SLOTS:
+            time.sleep(0.0002)
+        o = _prep_all4(self.idx[i % len(self.idx)])
+        for r in range(WORLD):
+            for k in self.offs:
+                self._view(slot, r, k)[...] = o[k][r]
+        self.seq[slot] = i
 
     def _producer_main(self):
         ts = [threading.Thread(target=self.work, daemon=True) for _ in range(a.workers)]
@@ -1513,6 +1617,19 @@ if FUSED:
         _SINK = torch.zeros(BL, len(HOT_L) * D, device=DEV, requires_grad=True)
         _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
     _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
+    KSTEP = int(os.environ.get("RECSYS_T_KSTEP", "1"))
+
+    def _fused_k(table, S_tab, S_acc, flatp, am, av, at, locs, inv32s, ws, denses, labels, slocs, perms, conts, endss):
+        """K training steps in ONE compiled region (Python / Dynamo / AOT overhead paid once per K steps)."""
+        losses = []
+        for k in range(KSTEP):
+            loss, newp, am, av, at, S_new, S_acc = _fused_step(
+                table, S_tab, S_acc, flatp, am, av, at, locs[k], inv32s[k], ws[k], denses[k], labels[k], slocs[k],
+                perms[k], conts[k], endss[k])
+            losses.append(loss)
+        return torch.stack(losses), newp, am, av, at, S_new, S_acc
+
+    _c_fused_k = (torch.compile(_fused_k, backend=CB) if CB else _fused_k) if KSTEP > 1 else None
     if os.environ.get("RECSYS_T_NOGUARD") == "1" and CB:
         # after the first compile, skip Dynamo guard evaluation on every call (shapes/dtypes never change here)
         _c_fused_g = _c_fused
@@ -1570,6 +1687,23 @@ def step_fused(p, t=None, p_next=None):
         FPROF["n"] += 1
     _STEPNO[0] += 1
     return loss
+
+
+def step_fused_k(ps, ts):
+    """ps: list of KSTEP host batches; ts: their device dicts (stacked along a new leading dim)."""
+    global _adam_m, _adam_v, _adam_t, S_acc
+    keys = ["loc", "inv32", "w", "dense", "label", "slocT" if "slocT" in ts else "sloc", "perm", "cont", "ends"]
+    losses, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused_k(
+        table, (_S_LEAF if _LEAVES else S_tab.detach()), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t,
+        *[ts[k] for k in keys])
+    _STEPNO[0] += KSTEP
+    return losses
+
+
+def stack_dev(ps):
+    """One H2D per key for K batches: np.stack on host, then a single non_blocking copy."""
+    keys = [k for k in ps[0] if k != "U"]
+    return {k: torch.from_numpy(np.stack([p[k] for p in ps])).to(DEV, non_blocking=True) for k in keys}
 
 
 def step(p, t=None, p_next=None):
@@ -1748,6 +1882,14 @@ _FIXED = int(os.environ.get("RECSYS_T_FIXED", "0"))       # benchmark: reuse the
 _LC = ProcLoader if os.environ.get("RECSYS_T_PROC", "1") == "1" else Loader
 if SHM and SHARD:
     _LC = ShmLoader
+# default for the sharded fast path: precompute all distinct batches once and keep them on device when they fit
+# (RECSYS_T_DEVRES_MAX_GB per rank, default 6); otherwise stream from the precomputed /dev/shm file
+_pre_bytes = sum(int(np.prod(sh)) * np.dtype(dt).itemsize for _, sh, dt in _slice_spec()) * (len(train["label"]) // B) \
+    if (SHARD and WORLD > 1 and FUSED) else 0
+_PRE_DEF = "1" if (SHARD and WORLD > 1 and FUSED and _pre_bytes < 24e9) else "0"
+if os.environ.get("RECSYS_T_PRECOMP", _PRE_DEF) == "1" and SHARD and WORLD > 1:
+    _LC = PrecompLoader
+    os.environ.setdefault("RECSYS_T_DEVRES", "1" if _pre_bytes / 1e9 <= float(os.environ.get("RECSYS_T_DEVRES_MAX_GB", "6")) else "0")
 loader = _LC(min(total, _FIXED) if _FIXED else total, np.random.default_rng(a.seed))
 t_last, last_i = time.time(), 0
 t0 = time.time()
@@ -1760,19 +1902,82 @@ def _batches():
         yield fx[i % len(fx)]
 
 
-_it = iter(_batches())
-_pn = next(_it, None)
-_tn = None
 HOST = {"wait": 0.0, "step": 0.0}
+_DEVRES = os.environ.get("RECSYS_T_DEVRES") == "1" and isinstance(loader, PrecompLoader) and FUSED
+if _DEVRES:
+    _dbs = loader.device_batches()
+    log(event="devres", batches=len(_dbs))
+    if KSTEP > 1:
+        _keys = [k for k in _dbs[0][1]]
+        # groups follow the global step order i -> batch i % nb (exactly the K=1 order); the group pattern repeats
+        # every lcm(nb, K) steps
+        import math as _math
+        _nb = len(_dbs)
+        _ng = _math.lcm(_nb, KSTEP) // KSTEP
+        _groups = [{k: torch.stack([_dbs[(g * KSTEP + q) % _nb][1][k] for q in range(KSTEP)]) for k in _keys}
+                   for g in range(_ng)]
+    i = 0
+    while i < total:
+        _h1 = time.perf_counter()
+        if KSTEP > 1:
+            gi = (i // KSTEP) % len(_groups)
+            losses = step_fused_k(None, _groups[gi]); nstep = KSTEP
+        else:
+            U_, d_ = _dbs[i % len(_dbs)]
+            losses = step_fused(None, d_, None).reshape(1); nstep = 1
+        if i >= 20:
+            HOST["step"] += time.perf_counter() - _h1
+        for q in range(nstep):
+            j = i + q
+            if j < 3 or (j + 1) % a.log_every == 0 or j == total - 1:
+                lv = float(losses[q]) * (WORLD if (WORLD > 1 and FLAT) else 1)
+                now = time.time()
+                ms = (now - t_last) * 1e3 / max(1, j + 1 - last_i)
+                log(event="train", step=j + 1, loss=lv, unique=0, ms_per_step=round(ms, 2), samples_per_s=round(B / ms * 1e3))
+                t_last, last_i = now, j + 1
+        i += nstep
+    total = i
+_it = iter(_batches() if not _DEVRES else [])
+_pn = next(_it, None) if not _DEVRES else None
+_tn = None
 _AHEAD = int(os.environ.get("RECSYS_T_AHEAD", "1"))     # H2D issued this many steps ahead (2 = double buffer)
 if FUSED and _AHEAD == 2:
     import collections as _col
     _dq = _col.deque()                                     # (p, device tensors) already issued
-    for _ in range(2):
+    _dq.append((_pn, to_dev(_pn)))                      # batch 0 was already pulled above (was skipped before)
+    for _ in range(1):
         _pp = next(_it, None)
         if _pp is not None:
             _dq.append((_pp, to_dev(_pp)))
-for i in range(total):
+if FUSED and KSTEP > 1 and not _DEVRES:
+    i = 0
+    _grp = [_pn] + [next(_it) for _ in range(KSTEP - 1)]        # _pn = batch 0 (already pulled above)
+    _tdev = stack_dev(_grp)
+    while i + KSTEP <= total:
+        _h0 = time.perf_counter()
+        _nxt = [next(_it, None) for _ in range(KSTEP)] if i + 2 * KSTEP <= total else None
+        _h1 = time.perf_counter()
+        losses = step_fused_k(_grp, _tdev)
+        if _nxt is not None:
+            _tdev_n = stack_dev(_nxt)                       # next group's H2D after this group is queued
+        if i >= 20:
+            HOST["wait"] += _h1 - _h0
+            HOST["step"] += time.perf_counter() - _h1
+        for k in range(KSTEP):
+            j = i + k
+            if j < 3 or (j + 1) % a.log_every == 0 or j == total - 1:
+                lv = float(losses[k]) * (WORLD if (WORLD > 1 and FLAT) else 1)
+                now = time.time()
+                ms = (now - t_last) * 1e3 / max(1, j + 1 - last_i)
+                log(event="train", step=j + 1, loss=lv, unique=int(_grp[k].get("U", 0)), ms_per_step=round(ms, 2),
+                    samples_per_s=round(B / ms * 1e3))
+                t_last, last_i = now, j + 1
+        i += KSTEP
+        if _nxt is None:
+            break
+        _grp, _tdev = _nxt, _tdev_n
+    total = i
+for i in range(total if not ((FUSED and KSTEP > 1) or _DEVRES) else 0):
     if FUSED and _AHEAD == 2:
         _h0 = time.perf_counter()
         p, tdev = _dq.popleft()

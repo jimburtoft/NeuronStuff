@@ -142,7 +142,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs, 3 seeds | 14.8 ms | **6.6M samples/s** | 0.7311-0.7314 | 0.7538-0.7542 | 0.904-0.908 |
+| PyTorch path, 3 epochs, 3 seeds | 10.3 ms | **9.5M samples/s** | 0.7311-0.7314 | 0.7538-0.7542 | 0.904-0.908 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -157,8 +157,16 @@ How it is built:
 - **A plain torch tower** with Keras-style glorot initialization, so accuracy matches the Keras model. The first
   layer is split into one weight per input part (no concat). The gate mixture is broadcast multiply-adds over a list
   of expert outputs.
-- **A C host input pipeline** (`recsys/_native/prep_fast.c`). Rank 0 deduplicates each global batch once, for
-  all ranks, and hands each rank its slice through a shared-memory ring.
+- **Input batches precomputed and kept on the device.**
+  - The C host prep (`recsys/_native/prep_fast.c`) prepares every distinct batch of the epoch once before training:
+    8 processes, about 1.5 s.
+  - When the batches fit (about 0.65 GB per NeuronCore here), all of them are uploaded to device memory once. The
+    training loop then does no host prep and no host-to-device copies.
+  - Python's ~4-5 ms of per-step dispatch then overlaps the ~10 ms of device work, instead of competing with input
+    preparation for the host CPUs.
+  - Batches that do not fit are streamed from a memory-mapped file instead.
+- `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (set by the trainer) stops the runtime's completion threads
+  from busy-polling host cores.
 - **The tower in explicit bf16** (weights and inputs cast per Linear, fp32 gate softmax) instead of autocast. Its
   relu uses a backward based on the saved output: the stock relu backward spent about 1 ms per step on mask casts.
 
