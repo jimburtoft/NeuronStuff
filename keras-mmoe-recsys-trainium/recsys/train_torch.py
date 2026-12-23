@@ -978,12 +978,14 @@ class TorchTower(nn.Module):
 
 class _ReluSaveOut(torch.autograd.Function):
     """relu whose backward uses the saved OUTPUT (mask = y > 0 in its own dtype): avoids the bf16 -> uint8 mask casts
-    of the stock relu backward (standalone tower fwd+bwd 10.2 -> 8.95 ms)."""
+    of the stock relu backward (standalone tower fwd+bwd 10.2 -> 8.95 ms). torch.func-compatible (setup_context)."""
     @staticmethod
-    def forward(ctx, x):
-        y = torch.relu(x)
-        ctx.save_for_backward(y)
-        return y
+    def forward(x):
+        return torch.relu(x)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(output)
 
     @staticmethod
     def backward(ctx, g):
@@ -1213,12 +1215,15 @@ if a.segsum == "nki":
         _FOS = torch.tensor(np.repeat(np.arange(len(HOT)), HOT))            # field of slot
 
         class EmbPool(torch.autograd.Function):
-            """pooled = emb_fwd(E, inv, w); backward returns per-slot row grads g_rows[b,s] = g[b, field(s)] * w[b,s]
-            (the segsum then reduces them per unique row)."""
+            """pooled = emb_fwd(E, inv, w); the grad wrt rows_dummy is the grad of pooled [B, F*D] (the per-slot expand
+            and segsum happen outside). torch.func-compatible (setup_context)."""
             @staticmethod
-            def forward(ctx, rows_dummy, E, inv, w):
-                ctx.save_for_backward(w)
+            def forward(rows_dummy, E, inv, w):
                 return _nki_embfwd(E, inv, w)
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                pass
 
             @staticmethod
             def backward(ctx, g):
@@ -1270,19 +1275,31 @@ if a.segsum == "nki":
                                for c, nfk, m in _blk], 0)                       # [R, D]
             return _Gm_t.t() @ rows_                                             # [VS, D]
 
-        _c_gw = comp(_gw_to_gS)
-        _c_wexp = comp(_wexp_of)
+        _inside = (os.environ.get("RECSYS_T_FUSED", "1" if (a.table == "sharded" and a.small_dense) else "0") == "1")
+        # inside the single compiled step the helpers are traced inline (a nested torch.compile breaks torch.func)
+        _c_gw = _gw_to_gS if _inside else comp(_gw_to_gS)
+        _c_wexp = _wexp_of if _inside else comp(_wexp_of)
 
-        class SmallPool(torch.autograd.Function):
+        class _SmallPoolFn(torch.autograd.Function):
+            """pooled = small_pool_fwd(slocT, wexp(S)); wexp is passed in (computed outside, no grad through it):
+            the backward returns dS directly (no differentiable ops inside forward -> torch.func-friendly)."""
             @staticmethod
-            def forward(ctx, S, slocT):
-                ctx.save_for_backward(slocT)
-                return _sp_fwd(slocT, _sel, _vidc, _c_wexp(S))
+            def forward(S, slocT, wexp):
+                return _sp_fwd(slocT, _sel, _vidc, wexp)
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.save_for_backward(inputs[1])
 
             @staticmethod
             def backward(ctx, g):
                 (slocT,) = ctx.saved_tensors
-                return _c_gw(_sp_bwd(g.to(torch.bfloat16).contiguous(), slocT, _sel, _vidr)), None
+                return _c_gw(_sp_bwd(g.to(torch.bfloat16).contiguous(), slocT, _sel, _vidr)), None, None
+
+        class SmallPool:
+            @staticmethod
+            def apply(S, slocT):
+                return _SmallPoolFn.apply(S, slocT, _c_wexp(S.detach()))
 
     if SHARD:
         @nki_op("recsys::segsum_own", mutates_args={})
@@ -1384,6 +1401,7 @@ if FUSED:
     _pnames = [p_ for p_ in params]
     _BFW = os.environ.get("RECSYS_T_BFW") == "1" and TDT is not None
     _named = [(nm, p_) for nm, p_ in tower.named_parameters() if p_.requires_grad]
+    assert [id(p_) for _, p_ in _named] == [id(p_) for p_ in _pnames], "flat layout must follow named_parameters order"
 
     def _fused_step(table, S_tab, S_acc, flatp, am, av, at, loc, inv32, w, dense, label, slocT, perm, cont, ends):
         if slocT.dtype == torch.int16:                         # row-major [BL, NS] int16 -> [NS, BL] fp16
@@ -1392,41 +1410,63 @@ if FUSED:
         ta_own = table[loc]                                       # [US, 2D] owned rows (reused by the update)
         own = (table[:, :D][loc] if _HALFG else ta_own[:, :D]).contiguous()
         E = _fc.all_gather_tensor(own, 0, _GRP)
-        with torch.enable_grad():
-            if _LEAVES:     # persistent leaf tensors (no per-step zeros / copy NEFFs); values unused / = S_tab
-                sink = _SINK
-                St = S_tab
-            else:
-                sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
-                St = S_tab.detach().requires_grad_(True)
-            if _SPFIRST:
-                sp = SmallPool.apply(St, slocT)
-                pooled = EmbPool.apply(sink, E, inv32, w)
-            else:
-                pooled = EmbPool.apply(sink, E, inv32, w)
-                sp = SmallPool.apply(St, slocT)
-            if _BFW:
-                # bf16 weight copies made ONCE (one cast of the flat buffer) and the tower run without autocast;
-                # grads flow back through the single cast to the fp32 master weights
-                fb = flatp.detach().requires_grad_(True)
-                fbb = fb.to(torch.bfloat16).reshape(-1)
-                wmap, o = {}, 0
-                for p_ in _pnames:
-                    n = p_.numel(); wmap[p_] = fbb[o:o + n].view(p_.shape); o += n
-                with torch.nn.utils.stateless._reparametrize_module(tower, {nm: wmap[p_] for nm, p_ in _named}):
-                    lg = tower(sink, w, dense.to(torch.bfloat16), pooled=[pooled.to(torch.bfloat16), sp.to(torch.bfloat16)])
-                loss = bce(lg, label) * (1.0 / WORLD)
-                gs2 = torch.autograd.grad(loss, [fb, sink, St])
-                gs = None
-            else:
-                loss = fwd_loss(sink, w, dense, label, pooled, sp)
-                gs = torch.autograd.grad(loss, _pnames + [sink, St])
-        if _BFW:
+        if _FUNC:
+            # functional grads (torch.func): the whole step traces into ONE graph (no autograd-engine split into
+            # fwd / bwd NEFFs). Params come from the flat buffer as views.
+            E = _fc.wait_tensor(E) if hasattr(_fc, "wait_tensor") else E
+            fl = flatp.reshape(-1).clone()                        # snapshot: flatp is updated in place below
+            pd, o = {}, 0
+            for nm, p_ in _named:
+                n = p_.numel(); pd[nm] = fl[o:o + n].view(p_.shape); o += n
+            sink0 = torch.zeros(BL, len(HOT_L) * D, device=table.device)
+
+            def _lossf(pd_, sink_, St_):
+                pooled_ = EmbPool.apply(sink_, E, inv32, w)
+                sp_ = SmallPool.apply(St_, slocT)
+                lg_ = torch.func.functional_call(tower, pd_, (sink_, w, dense), {"pooled": [pooled_, sp_]})
+                return bce(lg_, label) * (1.0 / WORLD)
+            (gpd, gsink, gS), loss = torch.func.grad_and_value(_lossf, argnums=(0, 1, 2))(pd, sink0, S_tab.detach().clone())
+            gflat = _cat_grads(*[gpd[nm] for nm, _ in _named])
+        else:
+          with torch.enable_grad():
+              if _LEAVES:     # persistent leaf tensors (no per-step zeros / copy NEFFs); values unused / = S_tab
+                  sink = _SINK
+                  St = S_tab
+              else:
+                  sink = torch.zeros(BL, len(HOT_L) * D, device=table.device, requires_grad=True)
+                  St = S_tab.detach().requires_grad_(True)
+              if _SPFIRST:
+                  sp = SmallPool.apply(St, slocT)
+                  pooled = EmbPool.apply(sink, E, inv32, w)
+              else:
+                  pooled = EmbPool.apply(sink, E, inv32, w)
+                  sp = SmallPool.apply(St, slocT)
+              if _BFW:
+                  # bf16 weight copies made ONCE (one cast of the flat buffer) and the tower run without autocast;
+                  # grads flow back through the single cast to the fp32 master weights
+                  fb = flatp.detach().requires_grad_(True)
+                  fbb = fb.to(torch.bfloat16).reshape(-1)
+                  wmap, o = {}, 0
+                  for p_ in _pnames:
+                      n = p_.numel(); wmap[p_] = fbb[o:o + n].view(p_.shape); o += n
+                  with torch.nn.utils.stateless._reparametrize_module(tower, {nm: wmap[p_] for nm, p_ in _named}):
+                      lg = tower(sink, w, dense.to(torch.bfloat16), pooled=[pooled.to(torch.bfloat16), sp.to(torch.bfloat16)])
+                  loss = bce(lg, label) * (1.0 / WORLD)
+                  gs2 = torch.autograd.grad(loss, [fb, sink, St])
+                  gs = None
+              else:
+                  loss = fwd_loss(sink, w, dense, label, pooled, sp)
+                  gs = torch.autograd.grad(loss, _pnames + [sink, St])
+        if _FUNC:
+            pass
+        elif _BFW:
             gflat, gsink, gS = gs2[0], gs2[1], gs2[2]
         else:
             gS = gs[-1]
             gsink = gs[-2]
             gflat = _cat_grads(*gs[:-2])
+        if _GDUMP:
+            _GD.append((gflat.detach().clone(), gsink.detach().clone(), gS.detach().clone()))
         # 2. dense grads: all_reduce (loss is pre-scaled by 1/W) + Adam (manual, same math as torch.optim.Adam)
         gflat = _fc.all_reduce(gflat, "sum", _GRP)
         at2 = at + 1
@@ -1466,6 +1506,9 @@ if FUSED:
         except Exception:  # noqa: BLE001
             pass
     _LEAVES = os.environ.get("RECSYS_T_LEAVES", "1") == "1"
+    _FUNC = os.environ.get("RECSYS_T_FUNC") == "1"
+    _GDUMP = os.environ.get("RECSYS_T_GDUMP") == "1"
+    _GD = []
     if _LEAVES:
         _SINK = torch.zeros(BL, len(HOT_L) * D, device=DEV, requires_grad=True)
         _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
@@ -1767,6 +1810,8 @@ for i in range(total):
             samples_per_s=round(B / ms * 1e3))
         t_last, last_i = now, i + 1
 wall = time.time() - t0
+if FUSED and _GDUMP and RANK == 0:
+    np.savez(os.environ.get("RECSYS_T_GDUMP_OUT", "/tmp/gdump.npz"), **{f"{k}{i}": t.float().cpu().numpy() for i, g in enumerate(_GD[:2]) for k, t in zip(("flat", "sink", "S"), g)})
 if os.environ.get("RECSYS_DUMP") and RANK == 0:
     np.savez(os.environ["RECSYS_DUMP"], *[p.detach().cpu().numpy() for p in params],
              table=(table.data if isinstance(table, nn.Parameter) else table)[:V, :D].cpu().numpy())
