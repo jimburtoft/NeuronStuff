@@ -562,8 +562,9 @@ class ShmLoader:
             self.seq[slot] = i                                   # publish (after the data writes)
 
     def _read(self, slot):
-        # zero-copy views (the slot is not reused until every rank has acked a batch _SHM_SLOTS later)
-        return {k: self._view(slot, RANK, k) for k in self.offs}
+        # copy out: a zero-copy view raced with the asynchronous (non_blocking) H2D of the slot (the slot can be
+        # rewritten once every rank has acked; the in-flight copy then read new data -- changed losses)
+        return {k: self._view(slot, RANK, k).copy() for k in self.offs}
 
     def __iter__(self):
         for i in range(self.steps):
@@ -572,8 +573,8 @@ class ShmLoader:
                 time.sleep(0.0001)
             p = self._read(slot)
             p["U"] = int(p["U"][0])
+            self.ack[RANK] = i
             yield p
-            self.ack[RANK] = i                                  # released after the step that used it was issued
 
 
 def _prep_shard_shared(ix, i):
@@ -909,6 +910,7 @@ class TorchTower(nn.Module):
         return torch.cat(outs, -1)
 
     def forward_xbf(self, rows, w, dense, pooled=None):
+        relu = _relu_t
         """Same math with explicit bf16 casts (no autocast): every Linear's weight / bias and input cast to bf16
         once; the gate softmax in fp32; the mix as a broadcast multiply + sum over a stacked [B, E, U2]."""
         bf = torch.bfloat16
@@ -918,9 +920,9 @@ class TorchTower(nn.Module):
         for xp, wp in zip(parts, self.l0_parts):
             y = torch.nn.functional.linear(xp.to(bf), wp.to(bf))
             acc = y if acc is None else acc + y
-        x = torch.relu(acc + self.bottom[0].bias.to(bf))
+        x = relu(acc + self.bottom[0].bias.to(bf))
         for lyr in list(self.bottom)[2:]:
-            x = L(x, lyr) if isinstance(lyr, nn.Linear) else lyr(x)
+            x = L(x, lyr) if isinstance(lyr, nn.Linear) else (relu(x) if isinstance(lyr, nn.ReLU) else lyr(x))
 
         def seq(x_, sq):
             for lyr in sq:
@@ -928,6 +930,8 @@ class TorchTower(nn.Module):
                     x_ = L(x_, lyr)
                 elif isinstance(lyr, nn.Sequential):
                     x_ = seq(x_, lyr)
+                elif isinstance(lyr, nn.ReLU):
+                    x_ = relu(x_)
                 else:
                     x_ = lyr(x_)
             return x_
@@ -938,6 +942,24 @@ class TorchTower(nn.Module):
             mt = (gt.unsqueeze(-1) * ex).sum(1)
             outs.append(seq(mt, tw))
         return torch.cat(outs, -1)
+
+
+class _ReluSaveOut(torch.autograd.Function):
+    """relu whose backward uses the saved OUTPUT (mask = y > 0 in its own dtype): avoids the bf16 -> uint8 mask casts
+    of the stock relu backward (standalone tower fwd+bwd 10.2 -> 8.95 ms)."""
+    @staticmethod
+    def forward(ctx, x):
+        y = torch.relu(x)
+        ctx.save_for_backward(y)
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        (y,) = ctx.saved_tensors
+        return torch.where(y > 0, g, torch.zeros((), dtype=g.dtype, device=g.device))
+
+
+_relu_t = _ReluSaveOut.apply if os.environ.get("RECSYS_T_RELU", "saveout") == "saveout" else torch.relu
 
 
 _XBF = (os.environ.get("RECSYS_T_XBF", "1") == "1" and a.tower_dtype == "bfloat16" and a.impl == "torch"
@@ -1402,18 +1424,26 @@ if FUSED:
 
 
 FPROF = {"h2d": 0.0, "call": 0.0, "copy": 0.0, "pre": 0.0, "n": 0}
+_H2D_THREAD = os.environ.get("RECSYS_T_H2DTHREAD", "0") == "1"   # measured slower (GIL)
+if _H2D_THREAD:
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    _H2D_POOL = _TPE(max_workers=1)
 
 
 def step_fused(p, t=None, p_next=None):
     global _adam_m, _adam_v, _adam_t, S_acc
     _a = time.perf_counter()
+    if t is not None and hasattr(t, "result"):
+        t = t.result()
     if t is None:
         t = to_dev(p)
     if os.environ.get("RECSYS_T_SYNCPRE") == "1":
         torch.neuron.synchronize()
         FPROF["sync"] = FPROF.get("sync", 0.0) + (time.perf_counter() - _a if _STEPNO[0] >= 20 else 0.0)
     _b = time.perf_counter()
-    if p_next is not None and _INPLACE:     # next batch's H2D BEFORE the step is queued (no blocking point after)
+    if p_next is not None and _INPLACE and _H2D_THREAD:
+        _NEXT[0] = _H2D_POOL.submit(to_dev, p_next)          # next batch's H2D on a side thread (a Future)
+    elif p_next is not None and _INPLACE:   # next batch's H2D BEFORE the step is queued (no blocking point after)
         _NEXT[0] = to_dev(p_next)
     loss, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused(
         table, S_tab.detach(), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],

@@ -142,7 +142,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs, 3 seeds | 16.3 ms | **6.0M samples/s** | 0.7310-0.7313 | 0.7537-0.7541 | 0.902-0.907 |
+| PyTorch path, 3 epochs, 3 seeds | 15.7 ms | **6.3M samples/s** | 0.7310-0.7313 | 0.7537-0.7541 | 0.902-0.907 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -159,7 +159,8 @@ How it is built:
   of expert outputs.
 - **A C host input pipeline** (`recsys/_native/prep_fast.c`). Rank 0 deduplicates each global batch once, for
   all ranks, and hands each rank its slice through a shared-memory ring.
-- **The tower in explicit bf16** (weights and inputs cast per Linear, fp32 gate softmax) instead of autocast.
+- **The tower in explicit bf16** (weights and inputs cast per Linear, fp32 gate softmax) instead of autocast. Its
+  relu uses a backward based on the saved output: the stock relu backward spent about 1 ms per step on mask casts.
 
 Gotchas found on the PyTorch path:
 - Write the BCE explicitly (`clamp_min(x,0) - x*y + log1p(exp(-|x|)))`). The compiled
