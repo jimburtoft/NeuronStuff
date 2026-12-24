@@ -13,8 +13,8 @@ There are two paths:
 - **Basic** (`run_kuairand.sh`): plain Keras layers and XLA only, no custom kernels. Start here; it is the easiest to
   adapt to your own model.
 - **Fast** (`run_kuairand_fast.sh`): the same model and data, with custom [NKI](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/)
-  embedding kernels, a sharded embedding table and a C input pipeline. It runs **about 10.5M samples/s on one
-  Trainium2 device**, 17x the basic 4-core number. See [The fast path](#the-fast-path-nki-kernels-105m-samplessdevice).
+  embedding kernels, a sharded embedding table and a C input pipeline. It runs **about 9.9M samples/s on one
+  Trainium2 device**, 16x the basic 4-core number. See [The fast path](#the-fast-path-nki-kernels-99m-samplessdevice).
 
 ## The model and data
 - **Data:** [KuaiRand-1K](https://huggingface.co/datasets/RuihaoZhang/KuaiRand-1k). It holds 11.7M interactions from a
@@ -85,7 +85,7 @@ Criteo AUC is measured on the first 1M validation rows.
 - **Correctness:** 4-core data parallel matches 1 core. On the same global batch the loss agrees to 1.5e-5 on device.
 - **Compiled graphs** are cached per process. A restart compiles again.
 
-## The fast path (NKI kernels, 10.5M samples/s/device)
+## The fast path (NKI kernels, 9.9M samples/s/device)
 ```bash
 ./run_kuairand_fast.sh          # 3 epochs, all 4 NeuronCores, global batch 98,304
 ```
@@ -94,7 +94,7 @@ split:
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| Fast path, 3 epochs, 3 seeds | 9.4 ms | **10.5M samples/s** | 0.7306-0.7315 | 0.7532-0.7546 | 0.899-0.906 |
+| Fast path, 3 epochs, 3 seeds | 9.9 ms | **9.9M samples/s** | 0.7306-0.7315 | 0.7532-0.7546 | 0.899-0.906 |
 | Same, global batch 131,072 | 14.9 ms | 8.8M samples/s | 0.7290 | 0.7516 | 0.886 |
 
 AUC here is after 3 epochs, so it is not directly comparable with the 1-epoch table above.
@@ -120,12 +120,11 @@ What is different from the basic path (flags in parentheses):
      8-wide contraction.
 5. **Row-wise Adagrad** as before, with each owned row stored next to its accumulator, so one gather and one scatter
    update both. Adam on the flattened dense weights (`--adam-flat`).
-6. **Device-resident batches** (`--device-resident`). Each distinct batch of the epoch is prepared once. Its device
-   arrays stay in memory, and later epochs reuse them in the same order. This needs about 0.65 GB per NeuronCore
-   here. Without it (streaming prep every step) the step is about 10.2 ms.
+6. **Per-epoch reshuffle with streaming input preparation** (the default, as in production). The next epoch's
+   order is computed in the background. `--device-resident` is a benchmark mode only: it reuses one shuffle for
+   every epoch and keeps those batches in device memory (9.4 ms/step).
 7. The trainer sets `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0`, so the runtime's completion threads do
-   not busy-poll. Together with device-resident batches, host CPU use drops from about 83 % to about 11 % of the
-   instance's 12 vCPUs, with the same step time.
+   not busy-poll. This frees host cores for input preparation with no change in device time.
 
 Batch size: 98,304 gave the best throughput *and* the best AUC on this data (it gives more update steps per epoch
 than 131,072 at the same learning rate). Above 131,072 the per-sample speed drops. Below 98,304 the step is fast
@@ -148,7 +147,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs, 3 seeds | 10.3 ms | **9.5M samples/s** | 0.7311-0.7314 | 0.7538-0.7542 | 0.904-0.908 |
+| PyTorch path, 3 epochs | 13.2 ms | **7.4M samples/s** | 0.7312 | 0.7538 | 0.908 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -163,14 +162,12 @@ How it is built:
 - **A plain torch tower** with Keras-style glorot initialization, so accuracy matches the Keras model. The first
   layer is split into one weight per input part (no concat). The gate mixture is broadcast multiply-adds over a list
   of expert outputs.
-- **Input batches precomputed and kept on the device.**
-  - The C host prep (`recsys/_native/prep_fast.c`) prepares every distinct batch of the epoch once before training:
-    8 processes, about 1.5 s.
-  - When the batches fit (about 0.65 GB per NeuronCore here), all of them are uploaded to device memory once. The
-    training loop then does no host prep and no host-to-device copies.
-  - Python's ~4-5 ms of per-step dispatch then overlaps the ~10 ms of device work, instead of competing with input
-    preparation for the host CPUs.
-  - Batches that do not fit are streamed from a memory-mapped file instead.
+- **A C host input pipeline** (`recsys/_native/prep_fast.c`). Rank 0 deduplicates each global batch once, for
+  all ranks, and hands each rank its slice through a shared-memory ring. Batches are reshuffled every epoch.
+- **4 training steps per compiled call** (`RECSYS_T_KSTEP=4`), which amortizes Python dispatch.
+- AUC matches the JAX path (JAX in the same run: 0.7314 / 0.7539 / 0.900).
+- The remaining gap to the JAX path (13.2 vs 9.9 ms) is host-side: torch-neuronx's Python dispatch of the step's
+  4 kernels plus input preparation on a 12-vCPU host. Device time is about 10 ms on both.
 - `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (set by the trainer) stops the runtime's completion threads
   from busy-polling host cores.
 - **The tower in explicit bf16** (weights and inputs cast per Linear, fp32 gate softmax) instead of autocast. Its

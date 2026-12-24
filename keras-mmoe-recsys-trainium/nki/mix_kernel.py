@@ -156,3 +156,66 @@ def mix_bwd2(dmix, g, ex, T: int, E: int, ncores: int):
         nisa.dma_copy(dst=dg[r0:r0 + P, :], src=dgs)
         nisa.dma_copy(dst=dex[r0:r0 + P, :], src=dxo)
     return dg, dex
+
+
+# ---- v3: like v2 but all VectorE outputs in the 16-bit dtype of ex (VectorE "performance mode": 2-4x for bf16 in/out
+# with unit-stride SBUF operands); gates as bf16 per-partition scalars. dg reduce kept in fp32 (accum_out).
+@nki.jit
+def mix_fwd3(g, ex, T: int, E: int, ncores: int):
+    B = g.shape[0]
+    U2 = ex.shape[1] // E
+    mix = nl.ndarray((B, T * U2), dtype=ex.dtype, buffer=nl.shared_hbm)
+    nt = B // P // ncores
+    pid = nl.program_id(0) if ncores > 1 else 0
+    for i in range(nt):
+        r0 = (pid * nt + i) * P
+        gs = nl.ndarray((P, T * E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=gs, src=g[r0:r0 + P, :])
+        xs = nl.ndarray((P, E * U2), dtype=ex.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xs, src=ex[r0:r0 + P, :])
+        ms = nl.ndarray((P, T * U2), dtype=ex.dtype, buffer=nl.sbuf)
+        for t in range(T):
+            acc = ms[0:P, t * U2:(t + 1) * U2]
+            nisa.tensor_scalar(dst=acc, data=xs[0:P, 0:U2], op0=nl.multiply, operand0=gs[0:P, t * E:t * E + 1])
+            for e in range(1, E):
+                nisa.scalar_tensor_tensor(dst=acc, data=xs[0:P, e * U2:(e + 1) * U2], op0=nl.multiply,
+                                          operand0=gs[0:P, t * E + e:t * E + e + 1], op1=nl.add, operand1=acc)
+        nisa.dma_copy(dst=mix[r0:r0 + P, :], src=ms)
+    return mix
+
+
+@nki.jit
+def mix_bwd3(dmix, g, ex, T: int, E: int, ncores: int):
+    B = g.shape[0]
+    U2 = ex.shape[1] // E
+    dg = nl.ndarray((B, T * E), dtype=nl.float32, buffer=nl.shared_hbm)
+    dex = nl.ndarray((B, E * U2), dtype=ex.dtype, buffer=nl.shared_hbm)
+    nt = B // P // ncores
+    pid = nl.program_id(0) if ncores > 1 else 0
+    for i in range(nt):
+        r0 = (pid * nt + i) * P
+        gs = nl.ndarray((P, T * E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=gs, src=g[r0:r0 + P, :])
+        xs = nl.ndarray((P, E * U2), dtype=ex.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xs, src=ex[r0:r0 + P, :])
+        ds = nl.ndarray((P, T * U2), dtype=dmix.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=ds, src=dmix[r0:r0 + P, :])
+        dgs = nl.ndarray((P, T * E), dtype=nl.float32, buffer=nl.sbuf)
+        dxs = nl.ndarray((P, E * U2), dtype=ex.dtype, buffer=nl.sbuf)
+        junk = nl.ndarray((P, U2), dtype=ex.dtype, buffer=nl.sbuf)
+        for e in range(E):
+            acc = dxs[0:P, e * U2:(e + 1) * U2]
+            xe = xs[0:P, e * U2:(e + 1) * U2]
+            for t in range(T):
+                dt = ds[0:P, t * U2:(t + 1) * U2]
+                ge = gs[0:P, t * E + e:t * E + e + 1]
+                if t == 0:
+                    nisa.tensor_scalar(dst=acc, data=dt, op0=nl.multiply, operand0=ge)
+                else:
+                    nisa.scalar_tensor_tensor(dst=acc, data=dt, op0=nl.multiply, operand0=ge, op1=nl.add,
+                                              operand1=acc)
+                nisa.scalar_tensor_tensor(dst=junk, data=xe, op0=nl.multiply, operand0=1.0, op1=nl.multiply,
+                                          operand1=dt, reduce_res=dgs[0:P, t * E + e:t * E + e + 1])
+        nisa.dma_copy(dst=dg[r0:r0 + P, :], src=dgs)
+        nisa.dma_copy(dst=dex[r0:r0 + P, :], src=dxs)
+    return dg, dex

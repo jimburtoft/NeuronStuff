@@ -453,15 +453,16 @@ if SHARE:
 
 
 _PREP6 = os.environ.get("RECSYS_T_PREP6", "0") == "1"      # OpenMP per-sample phase (measured: no gain)
-_SLOC_RM = os.environ.get("RECSYS_T_SLOCRM", "1") == "1"   # small ids row-major int16; transposed on device
+_SLOC_RM = os.environ.get("RECSYS_T_SLOCRM", "1") == "1"
+_RAWROW = os.environ.get("RECSYS_T_RAWROW", "0") == "1"      # raw rows to device (measured slower: 14.7 vs 13.6 ms)   # small ids row-major int16; transposed on device
 SHM = os.environ.get("RECSYS_T_SHM", "1") == "1" and WORLD > 1 and a.table == "sharded"   # rank 0 preps all ranks once
-_SHM_SLOTS = 8
+_SHM_SLOTS = int(os.environ.get("RECSYS_T_SLOTS", "8"))
 
 
 def _slice_spec():
     """(name, shape, dtype) of each per-rank array produced by prep_torch4 for ONE rank."""
     NS = len(SSLOTS) if SMALL_F else 0
-    sl = ("sloc", (BL, NS), np.int16) if _SLOC_RM else ("slocT", (NS, BL), np.float16)
+    sl = (("sraw", (BL, FT), np.int32) if _RAWROW else ("sloc", (BL, NS), np.int16)) if _SLOC_RM else ("slocT", (NS, BL), np.float16)
     return [("w", (BL, PFT), np.float32), ("inv32", (BL, PFT), np.int32), ("dense", (BL, ND), np.float32),
             ("label", (BL, T), np.float32), sl, ("uq", (UP,), np.int64),
             ("perm", (OWN_CAP,), np.int32), ("cont", (OWN_CAP,), np.float32), ("ends", (US,), np.int32),
@@ -493,9 +494,14 @@ def _prep_all4(ix):
     o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec()}
     invg = np.empty(B * PFT, np.int32)
     uq = np.empty(UP, np.int64)
-    _fn = (lib.prep_torch6 if _PREP6 else lib.prep_torch5) if _SLOC_RM else lib.prep_torch4
+    if _RAWROW and "pt7" not in _CL:
+        lib.prep_torch7.argtypes = lib.prep_torch3.argtypes
+        lib.prep_torch7.restype = ctypes.c_int64
+        _CL["pt7"] = True
+    _fn = (lib.prep_torch7 if _RAWROW else (lib.prep_torch6 if _PREP6 else lib.prep_torch5)) if _SLOC_RM else lib.prep_torch4
+    _slbuf = (o["sraw"] if _RAWROW else o["sloc"]) if _SLOC_RM else o["slocT"]
     U = _fn(_CL["cat32"].ctypes.data, FT, _CL["lcols"].ctypes.data, PFT, _CL["scols"].ctypes.data, NS,
-                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, (o["sloc"] if _SLOC_RM else o["slocT"]).ctypes.data,
+                        _CL["svoc"].ctypes.data, _CL["f16tab"].ctypes.data, _slbuf.ctypes.data,
                         _CL["dense32"].ctypes.data, ND, _CL["label32"].ctypes.data, T, ix64.ctypes.data, B,
                         0, BL, _CL["lo_l"].ctypes.data, _CL["hi_l"].ctypes.data, int(a.pad_id), WORLD, UP,
                         tl["stamp"].ctypes.data, tl["epoch"], tl["slot2"].ctypes.data, int(V), uq.ctypes.data,
@@ -510,6 +516,31 @@ def _prep_all4(ix):
     o["loc"][:] = np.where(u < V, u // WORLD, VL + np.arange(US)[None, :])
     o["U"][:] = U
     return o
+
+
+def _epoch_order(seed, n, nb, ep):
+    return np.sort(np.random.default_rng(seed + ep).permutation(n)[:nb * B].reshape(nb, B), axis=1)
+
+
+def _epoch_batch(seed, n, nb, i, cache, lock):
+    """Batch i with a fresh shuffle per epoch (production behaviour). The next epoch's order is computed on a
+    background thread when an epoch starts (a ~0.3 s permutation + sort would otherwise stall the pipeline)."""
+    ep, j = divmod(i, nb)
+    with lock:
+        if ep not in cache:
+            cache[ep] = _epoch_order(seed, n, nb, ep)
+        cur = cache[ep]
+        if (ep + 1) not in cache and not cache.get(("pending", ep + 1)):
+            cache[("pending", ep + 1)] = True
+
+            def _ahead(e=ep + 1):
+                o = _epoch_order(seed, n, nb, e)
+                with lock:
+                    cache[e] = o
+            threading.Thread(target=_ahead, daemon=True).start()
+        for old in [e for e in cache if isinstance(e, int) and e < ep - 1]:
+            del cache[old]
+    return cur[j]
 
 
 class PrecompLoader:
@@ -591,8 +622,14 @@ class ShmLoader:
     def __init__(self, steps, rng):
         from multiprocessing import shared_memory
         n = len(train["label"]); nb = n // B
-        order = rng.permutation(n)[:nb * B]
-        self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        self.n, self.nb = n, nb
+        self.seed = int(rng.integers(1 << 31))
+        self._ep, self._eplock = {}, threading.Lock()
+        if os.environ.get("RECSYS_T_SAMEORDER") == "1":        # old behaviour: one shuffle reused every epoch
+            order = rng.permutation(n)[:nb * B]
+            self.idx = [np.sort(order[i * B:(i + 1) * B]) for i in range(nb)]
+        else:
+            self.idx = None
         self.steps = steps
         spec = _slice_spec()
         self.offs, o = {}, 0
@@ -618,8 +655,9 @@ class ShmLoader:
             self.ctl = shared_memory.SharedMemory(name=cname)
         self.seq = np.ndarray((_SHM_SLOTS,), np.int64, self.ctl.buf, 0)            # batch index in each slot
         self.ack = np.ndarray((WORLD,), np.int64, self.ctl.buf, 8 * _SHM_SLOTS)    # last batch consumed per rank
-        if RANK == 0:
-            self.next, self.lock = 0, threading.Lock()
+        self.dist = os.environ.get("RECSYS_T_DISTPROD", "0") == "1"      # every rank produces i % W == RANK (measured slower: dispatch contention)
+        if RANK == 0 or self.dist:
+            self.next, self.lock = (RANK if self.dist else 0), threading.Lock()
             self.cv = threading.Condition()
             _np = int(os.environ.get("RECSYS_T_NPROD", "0"))
             if _np > 0:
@@ -652,9 +690,15 @@ class ShmLoader:
 
     def _make(self, i):
         slot = i % _SHM_SLOTS
+        t0 = time.perf_counter()
         while int(self.ack.min()) < i - _SHM_SLOTS:
             time.sleep(0.0002)
-        o = _prep_all4(self.idx[i % len(self.idx)])
+        t1 = time.perf_counter()
+        o = _prep_all4(self._batch(i))
+        t2 = time.perf_counter()
+        if os.environ.get("RECSYS_T_PRODLOG") == "1" and i % 50 == 0:
+            print(json.dumps({"event": "prod", "i": i, "ack_wait_ms": round((t1 - t0) * 1e3, 2),
+                              "prep_ms": round((t2 - t1) * 1e3, 2), "pid": os.getpid()}), flush=True)
         for r in range(WORLD):
             for k in self.offs:
                 self._view(slot, r, k)[...] = o[k][r]
@@ -667,6 +711,11 @@ class ShmLoader:
         for t_ in ts:
             t_.join()
 
+    def _batch(self, i):
+        if self.idx is not None:
+            return self.idx[i % len(self.idx)]
+        return _epoch_batch(self.seed, self.n, self.nb, i, self._ep, self._eplock)
+
     def _view(self, slot, r, k):
         o, sh, dt = self.offs[k]
         base = slot * self.slot_bytes + r * self.per_rank + o
@@ -675,13 +724,13 @@ class ShmLoader:
     def work(self):
         while True:
             with self.lock:
-                i = self.next; self.next += 1
+                i = self.next; self.next += (WORLD if self.dist else 1)
             if i >= self.steps:
                 return
             slot = i % _SHM_SLOTS
             while int(self.ack.min()) < i - _SHM_SLOTS:          # slot still held by a rank that has not consumed it
                 time.sleep(0.0002)
-            o = _prep_all4(self.idx[i % len(self.idx)])
+            o = _prep_all4(self._batch(i))
             for r in range(WORLD):
                 for k in self.offs:
                     self._view(slot, r, k)[...] = o[k][r]
@@ -1070,6 +1119,11 @@ class TorchTower(nn.Module):
             Wg = torch.cat([g.weight for g in self.gates], 0).to(bf)
             bg = torch.cat([g.bias for g in self.gates], 0).to(bf)
             gall = torch.softmax(torch.nn.functional.linear(x, Wg, bg).float().reshape(-1, Tn, En), -1).to(bf)
+            if _NKIMIX is not None:                 # NKI mixture fwd / bwd (VectorE, one read of each expert row)
+                mix = _NKIMIX(gall, ex)                                 # [B, T, U2] bf16
+                for t, tw in enumerate(self.towers):
+                    outs.append(seq(mix[:, t], tw))
+                return torch.cat(outs, -1)
             for t, tw in enumerate(self.towers):
                 outs.append(seq((gall[:, t].unsqueeze(-1) * ex).sum(1), tw))
             return torch.cat(outs, -1)
@@ -1098,9 +1152,54 @@ class _ReluSaveOut(torch.autograd.Function):
 
 
 _GATES1 = os.environ.get("RECSYS_T_GATES1", "1") == "1"
+_NKIMIX = None
+
+
+def _setup_nkimix():
+    """RECSYS_T_NKIMIX=1: the MMoE mixture via nki/mix_kernel.py mix_fwd2 / mix_bwd2 (exact fp32 accumulation)."""
+    global _NKIMIX
+    if os.environ.get("RECSYS_T_NKIMIX") != "1" or a.device != "neuron":
+        return
+    for _nd in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nki"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "nki")):
+        if os.path.isdir(_nd):
+            sys.path.insert(0, _nd)
+            break
+    import mix_kernel as _MK  # noqa: E402
+    from torch_neuronx import nki_op  # noqa: E402
+    nc = 2 if os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") == "2" else 1
+    Tn, En = len(spec["labels"]), cfg["n_experts"]
+
+    @nki_op("recsys::mix_fwd", mutates_args={})
+    def _mf(g2: torch.Tensor, ex2: torch.Tensor) -> torch.Tensor:
+        return _MK.mix_fwd2[nc](g2, ex2, Tn, En, nc) if nc > 1 else _MK.mix_fwd2(g2, ex2, Tn, En, 1)
+
+    @nki_op("recsys::mix_bwd", mutates_args={})
+    def _mb(dm2: torch.Tensor, g2: torch.Tensor, ex2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return _MK.mix_bwd2[nc](dm2, g2, ex2, Tn, En, nc) if nc > 1 else _MK.mix_bwd2(dm2, g2, ex2, Tn, En, 1)
+
+    class _Mix(torch.autograd.Function):
+        @staticmethod
+        def forward(g, ex):
+            Bn = g.shape[0]
+            return _mf(g.reshape(Bn, -1).float(), ex.reshape(Bn, -1)).reshape(Bn, Tn, -1)
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            ctx.save_for_backward(*inputs)
+
+        @staticmethod
+        def backward(ctx, gm):
+            g, ex = ctx.saved_tensors
+            Bn = g.shape[0]
+            dg, dex = _mb(gm.reshape(Bn, -1).to(ex.dtype).contiguous(), g.reshape(Bn, -1).float(), ex.reshape(Bn, -1))
+            return dg.reshape(g.shape).to(g.dtype), dex.reshape(ex.shape)
+
+    _NKIMIX = _Mix.apply
 _relu_t = _ReluSaveOut.apply if os.environ.get("RECSYS_T_RELU", "saveout") == "saveout" else torch.relu
 
 
+_setup_nkimix()
 _XBF = (os.environ.get("RECSYS_T_XBF", "1") == "1" and a.tower_dtype == "bfloat16" and a.impl == "torch"
         and a.emb_fwd == "nki" and os.environ.get("RECSYS_T_L0SPLIT", "1") == "1")
 
@@ -1159,7 +1258,15 @@ if FLAT:
         _o += n
     _NFLAT = flat_p.numel()
 
+    _NPAD = _NFLAT - sum(p.numel() for p in params)
+
     def _cat_grads(*gs):
+        if os.environ.get("RECSYS_T_CATPAD", "one") == "one":
+            # one concat including the zero pad (no second full-buffer copy)
+            parts = [g.reshape(-1) for g in gs]
+            if _NPAD:
+                parts.append(torch.zeros(_NPAD, device=gs[0].device, dtype=gs[0].dtype))
+            return torch.cat(parts).reshape(flat_p.shape)
         f = torch.cat([g.reshape(-1) for g in gs])
         return torch.cat([f, torch.zeros(_NFLAT - f.numel(), device=f.device, dtype=f.dtype)]).reshape(flat_p.shape)
     opt = torch.optim.Adam([flat_p], lr=a.lr, foreach=True)
@@ -1508,7 +1615,13 @@ if FUSED:
     assert [id(p_) for _, p_ in _named] == [id(p_) for p_ in _pnames], "flat layout must follow named_parameters order"
 
     def _fused_step(table, S_tab, S_acc, flatp, am, av, at, loc, inv32, w, dense, label, slocT, perm, cont, ends):
-        if slocT.dtype == torch.int16:                         # row-major [BL, NS] int16 -> [NS, BL] fp16
+        if slocT.dtype == torch.int32:                         # raw rows [BL, FT] int32 -> small ids [NS, BL] fp16
+            sc = slocT[:, _SC_T]                               # [BL, NS] raw small-field ids
+            v = torch.minimum(torch.clamp(sc, min=0), _SV_T - 1)
+            if a.pad_id >= 0:
+                v = torch.where(sc == a.pad_id, torch.full_like(v, -1), v)
+            slocT = v.t().contiguous().to(torch.float16)
+        elif slocT.dtype == torch.int16:                       # row-major [BL, NS] int16 -> [NS, BL] fp16
             slocT = slocT.t().contiguous().to(torch.float16)
         # 1. owned rows -> all_gather -> E [UP, D]
         ta_own = table[loc]                                       # [US, 2D] owned rows (reused by the update)
@@ -1616,6 +1729,8 @@ if FUSED:
     if _LEAVES:
         _SINK = torch.zeros(BL, len(HOT_L) * D, device=DEV, requires_grad=True)
         _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
+    _SC_T = torch.from_numpy(np.ascontiguousarray(SSLOTS, dtype=np.int64)).to(DEV)
+    _SV_T = torch.from_numpy(np.ascontiguousarray(S_VOC, dtype=np.int32)).to(DEV)
     _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
     KSTEP = int(os.environ.get("RECSYS_T_KSTEP", "1"))
 
@@ -1680,7 +1795,7 @@ def step_fused(p, t=None, p_next=None):
             FPROF["todev"] = FPROF.get("todev", 0.0) + time.perf_counter() - _q0
     loss, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused(
         table, (_S_LEAF if _LEAVES else S_tab.detach()), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t, t["loc"], t["inv32"], t["w"],
-        t["dense"], t["label"], t["slocT"] if "slocT" in t else t["sloc"], t["perm"], t["cont"], t["ends"])
+        t["dense"], t["label"], next(t[k] for k in ("slocT", "sloc", "sraw") if k in t), t["perm"], t["cont"], t["ends"])
     if p_next is not None and _INPLACE and _H2D_AT == "after" and not _H2D_THREAD:
         _NEXT[0] = to_dev(p_next)
     _c = time.perf_counter()
@@ -1702,7 +1817,7 @@ def step_fused(p, t=None, p_next=None):
 def step_fused_k(ps, ts):
     """ps: list of KSTEP host batches; ts: their device dicts (stacked along a new leading dim)."""
     global _adam_m, _adam_v, _adam_t, S_acc
-    keys = ["loc", "inv32", "w", "dense", "label", "slocT" if "slocT" in ts else "sloc", "perm", "cont", "ends"]
+    keys = ["loc", "inv32", "w", "dense", "label", next(k for k in ("slocT", "sloc", "sraw") if k in ts), "perm", "cont", "ends"]
     losses, newp, _adam_m, _adam_v, _adam_t, S_new, S_acc = _c_fused_k(
         table, (_S_LEAF if _LEAVES else S_tab.detach()), S_acc, flat_p.data, _adam_m, _adam_v, _adam_t,
         *[ts[k] for k in keys])
@@ -1896,8 +2011,9 @@ if SHM and SHARD:
 # (RECSYS_T_DEVRES_MAX_GB per rank, default 6); otherwise stream from the precomputed /dev/shm file
 _pre_bytes = sum(int(np.prod(sh)) * np.dtype(dt).itemsize for _, sh, dt in _slice_spec()) * (len(train["label"]) // B) \
     if (SHARD and WORLD > 1 and FUSED) else 0
-_PRE_DEF = "1" if (SHARD and WORLD > 1 and FUSED and _pre_bytes < 24e9) else "0"
+_PRE_DEF = "0"   # benchmark-only: precomputed / device-resident batches reuse ONE shuffle every epoch
 if os.environ.get("RECSYS_T_PRECOMP", _PRE_DEF) == "1" and SHARD and WORLD > 1:
+    log(event="warning", msg="RECSYS_T_PRECOMP: one shuffle reused every epoch (benchmark mode, not production)")
     _LC = PrecompLoader
     os.environ.setdefault("RECSYS_T_DEVRES", "1" if _pre_bytes / 1e9 <= float(os.environ.get("RECSYS_T_DEVRES_MAX_GB", "6")) else "0")
 loader = _LC(min(total, _FIXED) if _FIXED else total, np.random.default_rng(a.seed))

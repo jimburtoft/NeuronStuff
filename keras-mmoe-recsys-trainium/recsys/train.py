@@ -59,7 +59,7 @@ ap.add_argument("--tower-dtype", default="float32", choices=["float32", "bfloat1
 ap.add_argument("--nki-scatter", action="store_true", help="with --shard-update: NKI row scatter of the gathered rows")
 ap.add_argument("--expert-mode", default="fused", choices=["fused", "split", "split2", "slices", "slices2"],
                 help="--tower fused expert layout; slices = layer-2 per expert on column slices (no batch-dim einsums)")
-ap.add_argument("--head-mode", default="batched", choices=["batched", "bcast", "pertask", "matmul", "concat", "nki", "fma", "fma2", "fma3", "fma4", "fma5"],
+ap.add_argument("--head-mode", default="batched", choices=["batched", "bcast", "pertask", "matmul", "concat", "nki", "fma", "fma2", "fma3", "fma4", "fma5", "nki5"],
                 help="--tower fused gate mixture: bcast = broadcast-multiply + reduce (avoids a >49k-row cliff)")
 ap.add_argument("--tower-chunk-rolled", action="store_true", help="use jax.lax.map (rolled) for --tower-chunk")
 ap.add_argument("--tower-chunk", type=int, default=0, help="--tower fused: micro-batch size per core (0 = off)")
@@ -602,8 +602,15 @@ class Loader:
         self.d, self.steps = data, steps
         n = len(data["label"])
         nb = n // B
-        order = np.arange(nb * B) if a.no_shuffle else rng.permutation(n)[:nb * B]
-        self.idx = [order[i * B:(i + 1) * B] for i in range(nb)]
+        self.nb, self.n = nb, n
+        self.seed = int(rng.integers(1 << 31))
+        if a.no_shuffle or a.device_resident or a.bench_fixed:
+            # one fixed order reused every epoch (benchmark / device-resident mode only)
+            order = np.arange(nb * B) if a.no_shuffle else rng.permutation(n)[:nb * B]
+            self.idx = [order[i * B:(i + 1) * B] for i in range(nb)]
+        else:
+            self.idx = None                                 # per-epoch reshuffle (production behaviour)
+            self._ep = {}
         self.q = queue.Queue(a.prefetch)
         self.next = 0
         self.lock = threading.Lock()
@@ -612,6 +619,27 @@ class Loader:
         self.cv = threading.Condition()
         for t in self.ts:
             t.start()
+
+    def _batch(self, i):
+        if self.idx is not None:
+            return self.idx[i % len(self.idx)]
+        ep, j = divmod(i, self.nb)
+        mk = lambda e: np.random.default_rng(self.seed + e).permutation(self.n)[:self.nb * B]
+        with self.lock:
+            if ep not in self._ep:
+                self._ep[ep] = mk(ep)
+            order = self._ep[ep]
+            if (ep + 1) not in self._ep and not self._ep.get(("pending", ep + 1)):
+                self._ep[("pending", ep + 1)] = True
+
+                def _ahead(e=ep + 1):                       # next epoch's permutation off the critical path
+                    o = mk(e)
+                    with self.lock:
+                        self._ep[e] = o
+                threading.Thread(target=_ahead, daemon=True).start()
+            for old in [e for e in self._ep if isinstance(e, int) and e < ep - 1]:
+                del self._ep[old]
+        return order[j * B:(j + 1) * B]
 
     def work(self):
         _aff = os.environ.get("RECSYS_WORKER_CPUS")        # e.g. "4-11": pin prep workers away from dispatch
@@ -632,7 +660,7 @@ class Loader:
                 self.next += 1
             if i >= self.steps:
                 return
-            ix = np.sort(self.idx[i % len(self.idx)])
+            ix = np.sort(self._batch(i))
             if _fast_path():
                 if _CPERM is None:
                     _counting_perm(np.zeros(1, np.int32), 1)

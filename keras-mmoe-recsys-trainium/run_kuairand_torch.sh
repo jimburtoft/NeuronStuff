@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 DATA=${DATA:-$HOME/data}
 source /opt/aws_neuronx_venv_torch_neuronx_2_14_3_1/bin/activate
 pip install -q -r "$HERE/requirements.txt"
-export NEURON_LOGICAL_NC_CONFIG=2 NEURON_RT_NUM_CORES=4 RECSYS_T_PROC=0
+export NEURON_LOGICAL_NC_CONFIG=2 NEURON_RT_NUM_CORES=4 RECSYS_T_PROC=0 RECSYS_T_KSTEP=4   # 4 steps per compiled call
 
 if [ ! -f "$DATA/kuairand1k/spec.json" ]; then
   mkdir -p "$DATA/kuairand_raw"
@@ -21,4 +21,4 @@ cd "$HERE/recsys"
 torchrun --nproc_per_node 4 --master_port 29531 train_torch.py --data "$DATA/kuairand1k" --out "$HERE/runs/kuairand_torch" \
   --batch 98304 --emb-dim 16 --pad-id 0 --epochs 3 --log-every 20 \
   --impl torch --emb rowwise --table sharded --emb-fwd nki --segsum nki --small-dense 1024 \
-  --tower-dtype bfloat16 --workers 1 "$@"
+  --tower-dtype bfloat16 --workers 5 "$@"

@@ -14,9 +14,13 @@ from keras import layers, ops
 
 
 def mlp(units, name, last_act="relu"):
+    import os as _o
     ls = []
     for j, u in enumerate(units):
-        ls.append(layers.Dense(u, activation=(last_act if j == len(units) - 1 else "relu"), name=f"{name}_{j}"))
+        act = last_act if j == len(units) - 1 else "relu"
+        if act == "relu" and _o.environ.get("RECSYS_RELU") == "mask":
+            act = lambda x: _relu_mask(x)                     # noqa: E731  (saved-output VJP, see _relu_mask)
+        ls.append(layers.Dense(u, activation=act, name=f"{name}_{j}"))
     return keras.Sequential(ls, name=name)
 
 
@@ -196,7 +200,7 @@ class FusedTower(keras.layers.Layer):
                 t1 = ops.relu(ops.matmul(mt, c(self.wt)[t]) + c(self.bt)[t])                 # [B, Ut]
                 outs.append(ops.matmul(t1, ops.expand_dims(c(self.wo)[t], -1)) + c(self.bo)[t])
             return ops.concatenate(outs, axis=-1)
-        if self.cfg.get("head_mode") in ("fma3", "fma4", "fma5"):
+        if self.cfg.get("head_mode") in ("fma3", "fma4", "fma5", "nki5"):
             import os as _os
             l2 = _os.environ.get("RECSYS_L2", "einsum")
             if _os.environ.get("RECSYS_FUSE_GATE"):
@@ -218,7 +222,8 @@ class FusedTower(keras.layers.Layer):
                                       + c(self.b2)[e]) for e in range(E)]
             else:                    # layer 2 batched einsum, then unstack into a list
                 ex = ops.relu(ops.einsum("beu,euv->bev", ops.reshape(e1, (-1, E, U1)), c(self.w2)) + c(self.b2))
-                self._exl = ops.unstack(ex, axis=1)
+                self._exs = ex
+                self._exl = ops.unstack(ex, axis=1) if self.cfg.get("head_mode") != "nki5" else None
             mode = "_done"
         if mode == "_done":
             pass
@@ -289,6 +294,15 @@ class FusedTower(keras.layers.Layer):
             mix = nki_mix(g, ex)                                             # NKI VectorE mixture fwd/bwd
         elif head == "fma2":
             mix = fma_mix(g, ex)
+        elif head == "nki5":
+            # NKI mixture (one read of each expert row per sample) + fma5's per-task 2-D tower matmuls
+            ex = self._exs if getattr(self, "_exs", None) is not None else ops.stack(self._exl, axis=1)
+            mix = nki_mix(g, ex)                                             # [B, T, U2]
+            outs = []
+            for t in range(T):
+                t1 = ops.relu(ops.matmul(mix[:, t], c(self.wt)[t]) + c(self.bt)[t])
+                outs.append(ops.sum(t1 * c(self.wo)[t], axis=-1, keepdims=True) + c(self.bo)[t])
+            return ops.concatenate(outs, axis=-1)
         elif head in ("fma3", "fma4", "fma5"):
             # ex unstacked into a LIST of per-expert [B, U2]: autodiff of the per-expert uses produces a stack in
             # the backward instead of E pad + add pairs (device 18.2 -> 17.4 ms)
@@ -359,6 +373,8 @@ def _relu_mask(x):
             return y, y
 
         def f_bwd(y, g):
+            if _os_m.environ.get("RECSYS_RELU_BWD", "where") == "where":
+                return (jnp.where(y > 0, g, jnp.zeros((), g.dtype)),)
             return (g * (y > 0).astype(g.dtype),)
 
         f.defvjp(f_fwd, f_bwd)
@@ -370,6 +386,7 @@ if _os_m.environ.get("RECSYS_RELU") == "mask":
     _orig_relu = ops.relu
     ops = type("ops_shim", (), {k: getattr(ops, k) for k in dir(ops) if not k.startswith("__")})
     ops.relu = staticmethod(_relu_mask)
+    # the bottom MLP Dense layers get it through mlp() (activation resolved at layer build time)
 
 
 _FMA = {}
@@ -436,13 +453,16 @@ def nki_mix(g, ex):
             if os.path.isdir(_nd):
                 sys.path.insert(0, _nd)
                 break
-        from mix_kernel import mix_fwd, mix_bwd
+        from mix_kernel import mix_fwd, mix_bwd, mix_fwd2, mix_bwd2
+        v2 = os.environ.get("RECSYS_MIX_V", "2") == "2"     # v2: one sample per partition, fused FMA chains
 
         def call(k, *args):
             return k[ncores](*args) if ncores > 1 else k(*args)
 
         @jax.custom_vjp
         def f(g2, ex2):
+            if v2:
+                return call(mix_fwd2, g2.astype(jnp.float32), ex2, T, E, ncores)
             return call(mix_fwd, g2, ex2, T, E, J, ncores)
 
         def f_fwd(g2, ex2):
@@ -450,7 +470,10 @@ def nki_mix(g, ex):
 
         def f_bwd(res, dm):
             g2, ex2 = res
-            dg, dex = call(mix_bwd, dm.astype(ex2.dtype), g2, ex2, T, E, J, ncores)
+            if v2:
+                dg, dex = call(mix_bwd2, dm.astype(ex2.dtype), g2.astype(jnp.float32), ex2, T, E, ncores)
+            else:
+                dg, dex = call(mix_bwd, dm.astype(ex2.dtype), g2, ex2, T, E, J, ncores)
             return dg.astype(g2.dtype), dex.astype(ex2.dtype)
 
         f.defvjp(f_fwd, f_bwd)

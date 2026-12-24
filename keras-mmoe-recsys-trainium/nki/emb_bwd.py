@@ -17,6 +17,7 @@ Outputs:
 Math (identical to train.py local_step):  red[u] = sum_{k: slot[k]=u} grow[k]
   a = acc[uid[u]] + red[u]^2 ; acc[uid[u]] = a ; table[uid[u]] -= lr * red[u] / sqrt(a)
 """
+import os as _os
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -305,3 +306,4 @@ def emb_segsum_lnc2(grow, slot, umax: int):
     N = grow.shape[0]
     import segsum_sched as _SS
     return _SS.segsum_v(grow, slot, umax, 1, 0, 16, 1, 1, 0, 1)
+
