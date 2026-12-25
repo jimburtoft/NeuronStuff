@@ -112,7 +112,7 @@ Versions in the environment after the install:
 | Component | Version |
 |---|---|
 | vllm | `0.32.0` |
-| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `40c649c` or later) |
+| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `aceb16c` or later) |
 | vllm-neuron-contrib-mistral | `0.1.0` (from the branch's `contrib/models/mistral`) |
 | transformers | `5.17.0` |
 | nki | `0.8.0` |
@@ -287,10 +287,12 @@ python derive_text_only.py ~/small32 ~/Mistral-Small-3.2-24B-text     # 44 GB, M
 
 export NEURON_SKIP_EFA_AFFINITY=1 NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.25
 export VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8 MISTRAL_FUSE_DECODE_NORMS=1 MISTRAL_FP8_MLP=1
+# 24B-specific kernels (branch aceb16c or later; each validated for exactly this model at TP4 LNC2, off by default):
+export MISTRAL_FP8_MLP_T8_VENDORED=1 MISTRAL_ATTN_TKG_BATCH_SHARD=1 MISTRAL_FP8_MLP_CTE_VENDORED=1
 vllm serve ~/Mistral-Small-3.2-24B-text --served-model-name Mistral-Small-3.2-24B --tokenizer-mode mistral \
   --tensor-parallel-size 4 --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 128 --no-enable-prefix-caching \
   --additional-config '{"neuron_config": {
-     "num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096],
+     "num_batched_tokens_buckets": [128, 256, 384, 512, 768, 1024, 1536, 2048, 4096],
      "num_seqs_buckets": [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128],
      "decode_context_length_buckets": [1024, 2048]}}'
 ```
@@ -314,6 +316,27 @@ steps gain less than 5 %):
 Packed prefill matters more here than for the long 7B shapes above (+40 % at peak) because the prompts are short
 and the answers tiny, so prefill dominates. An fp32 Hugging Face reference accepted 100 % of 200 greedy answers with
 all four options, both one at a time and at 64 concurrent.
+
+### 24B-specific kernels
+
+Three NKI kernels on the branch are tuned for this model's exact shapes (TP4, LNC2; each is a vendored copy of the
+nkilib kernel reached only through an exact-config guard, so every other shape keeps the stock kernel). Same
+workload, 9 prefill buckets (adds 384/768/1536):
+
+| Step (cumulative) | kernel per call | TPOT p50, 1 / 8 / 64 concurrent | TTFT p50, 1 / 8 concurrent | output tok/s at 64 |
+|---|---|---:|---:|---:|
+| All four options + 384/768/1536 prefill buckets | | 14.5 / 27.7 / 105.5 ms | 46.5 / 93.7 ms | 542 |
+| + decode MLP kernel (`MISTRAL_FP8_MLP_T8_VENDORED`): gate/up epilogue on 128 partitions, non-overlapping down-weight prefetch, deeper weight ring | 284 -> 237 us | 12.3 / 25.5 / 106.9 ms | 47.4 / 92.6 ms | 539 |
+| + decode attention (`MISTRAL_ATTN_TKG_BATCH_SHARD`): split the batch, not the KV context, across the two cores, so cache blocks stay 8 tokens and DMA transposes work | 139 -> 104 us | 12.3 / 24.7 / 107.2 ms | 47.6 / 92.1 ms | 538 |
+| + prefill MLP (`MISTRAL_FP8_MLP_CTE_VENDORED`): hardware DMA for down weights, 8-deep weight rings, overlapped cross-core tail, RMSNorm + FP8 quantization inside the kernel | 535 -> 477 us at 384 tokens | 12.3 / **24.2** / **103.6** ms | 47.0 / **79.4** ms | **555** |
+
+- The decode MLP and prefill MLP kernels give bitwise-identical output to the stock nkilib kernels at every validated
+  shape. The batch-sharded attention changes the softmax accumulation order: its output stays within the stock kernel's
+  own error against an fp32 reference, and the KV cache it writes is bitwise identical.
+- An fp32 Hugging Face reference accepted 100 % of 200 greedy answers at 1 and 64 concurrent after each step; GSM8K
+  stayed at 95.1-95.4 %.
+- The decode kernels apply at batch 1-8 (MLP) and batch 8 with a 1,024-token context bucket (attention), which is
+  why 64 concurrent barely moves until the prefill kernel lands; the prefill kernel helps every concurrency.
 
 **Needs `40c649c` or later on the branch.** Earlier commits turn off the FP8 decode MLP's column tiling at this
 model's size (8,192 MLP columns per core). That gave wrong logprobs at 32-64 concurrent decodes: the fp32 reference
