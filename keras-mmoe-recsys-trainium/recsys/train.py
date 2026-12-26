@@ -59,7 +59,7 @@ ap.add_argument("--tower-dtype", default="float32", choices=["float32", "bfloat1
 ap.add_argument("--nki-scatter", action="store_true", help="with --shard-update: NKI row scatter of the gathered rows")
 ap.add_argument("--expert-mode", default="fused", choices=["fused", "split", "split2", "slices", "slices2"],
                 help="--tower fused expert layout; slices = layer-2 per expert on column slices (no batch-dim einsums)")
-ap.add_argument("--head-mode", default="batched", choices=["batched", "bcast", "pertask", "matmul", "concat", "nki", "fma", "fma2", "fma3", "fma4", "fma5", "nki5"],
+ap.add_argument("--head-mode", default="batched", choices=["batched", "bcast", "pertask", "matmul", "concat", "nki", "fma", "fma2", "fma3", "fma4", "fma5", "nki5", "nkih", "abl", "abl2"],
                 help="--tower fused gate mixture: bcast = broadcast-multiply + reduce (avoids a >49k-row cliff)")
 ap.add_argument("--tower-chunk-rolled", action="store_true", help="use jax.lax.map (rolled) for --tower-chunk")
 ap.add_argument("--tower-chunk", type=int, default=0, help="--tower fused: micro-batch size per core (0 = off)")
@@ -1018,7 +1018,7 @@ if a.emb == "nki" and a.table == "sharded" and SMALL_F:
     def small_pool_nki(S, sid, sw):
         """NKI one-hot TensorE pooling (nki/small_pool.py) with a custom VJP -> [BL, n_small*D] bf16."""
         if "f" not in _SPK:
-            from small_pool import small_pool_fwd, small_pool_bwd, plan as _sp_plan
+            from small_pool import small_pool_fwd, small_pool_fwd_s, small_pool_bwd, wexp_chunks, plan as _sp_plan
             pl = _sp_plan([(_vocab_f[f], HOT[f]) for f in SMALL_F], D)
             nc = 2 if LNC2 else 1
             call = (lambda k, *x: k[nc](*x)) if nc > 1 else (lambda k, *x: k(*x))
@@ -1043,15 +1043,46 @@ if a.emb == "nki" and a.table == "sharded" and SMALL_F:
                         m[p_, pl["fld"][r] - c0 // D] = 1.0
                 blk.append((b_ * 512 + off, nfk, jnp.asarray(m)))
 
+            # expanded-row layout (small_pool.plan): field j, hot copy c, vid x -> one contiguous run of v_j rows
+            # per (j, c) that selects S[foff_j : foff_j + v_j]. Static slices instead of the fp32 0/1 matmul
+            # (Gm [R, VS] @ S was ~0.65 ms of TensorE at N=16 on the step's critical path; same in the bwd).
+            _segs, _r, _fo = [], 0, 0
+            for _j, _f in enumerate(SMALL_F):
+                _v, _h = _vocab_f[_f], HOT[_f]
+                for _c in range(_h):
+                    _segs.append((_r, _fo, _v, _j)); _r += _v
+                _fo += _v
+            _R0 = _r
+            _WMODE = os.environ.get("RECSYS_SD_WEXP", "kernel")   # kernel (in-SBUF build, bit-exact) | mm | slice (slower)
+            _WSLICE = _WMODE == "slice"
+            _chunks = wexp_chunks([(_vocab_f[f], HOT[f]) for f in SMALL_F], D)
+
             def wexp_of(S):
-                Sr = jnp.dot(Gm_j, S)                                                         # [R, D]
-                return (fld1h[:, :, None] * Sr[:, None, :]).reshape(R, -1).astype(jnp.bfloat16)
+                if not _WSLICE:
+                    Sr = jnp.dot(Gm_j, S)                                                     # [R, D]
+                    return (fld1h[:, :, None] * Sr[:, None, :]).reshape(R, -1).astype(jnp.bfloat16)
+                Sb = S.astype(jnp.bfloat16)
+                blocks = [jnp.pad(Sb[fo:fo + v], ((0, 0), (j * D, (NFs - 1 - j) * D))) for _, fo, v, j in _segs]
+                if R > _R0:
+                    blocks.append(jnp.zeros((R - _R0, NFs * D), jnp.bfloat16))
+                return jnp.concatenate(blocks, 0)                                             # [R, NFs*D]
 
             def gw_to_gS(gw):
                 g2 = jnp.sum(gw, 0)                                                           # [P, 1024]
                 rows = jnp.concatenate([jnp.sum(g2[:, c:c + nfk * D].reshape(128, nfk, D) * m[:, :, None], 1)
                                         for c, nfk, m in blk], 0)                             # [R, D]
-                return jnp.dot(Gm_j.T, rows)                                                  # [VS, D]
+                if not _WSLICE:
+                    return jnp.dot(Gm_j.T, rows)                                              # [VS, D]
+                out, i = [], 0
+                while i < len(_segs):                       # sum the hot copies of each field
+                    r0, fo, v, j = _segs[i]
+                    acc = rows[r0:r0 + v]
+                    i += 1
+                    while i < len(_segs) and _segs[i][3] == j:
+                        acc = acc + rows[_segs[i][0]:_segs[i][0] + v]
+                        i += 1
+                    out.append(acc)
+                return jnp.concatenate(out, 0)                                                # [VS, D]
 
             _ab = os.environ.get("RECSYS_SD_ABLK", "")
 
@@ -1059,6 +1090,8 @@ if a.emb == "nki" and a.table == "sharded" and SMALL_F:
             def f(S, slocT):
                 if "fwdk" in _ab:
                     return jnp.zeros((BL, NFs * D), jnp.bfloat16) + (1e-30 * (jnp.sum(slocT) + jnp.sum(wexp_of(S)))).astype(jnp.bfloat16)
+                if _WMODE == "kernel":            # wexp built in SBUF from S (no XLA expansion on the critical path)
+                    return call(small_pool_fwd_s, slocT, sel, vidc, S.astype(jnp.bfloat16), _chunks, pl["spans"], nc)
                 return call(small_pool_fwd, slocT, sel, vidc, wexp_of(S), pl["spans"], nc)
 
             def f_fwd(S, slocT):

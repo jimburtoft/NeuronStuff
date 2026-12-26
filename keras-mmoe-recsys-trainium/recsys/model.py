@@ -200,7 +200,7 @@ class FusedTower(keras.layers.Layer):
                 t1 = ops.relu(ops.matmul(mt, c(self.wt)[t]) + c(self.bt)[t])                 # [B, Ut]
                 outs.append(ops.matmul(t1, ops.expand_dims(c(self.wo)[t], -1)) + c(self.bo)[t])
             return ops.concatenate(outs, axis=-1)
-        if self.cfg.get("head_mode") in ("fma3", "fma4", "fma5", "nki5"):
+        if self.cfg.get("head_mode") in ("fma3", "fma4", "fma5", "nki5", "nkih", "abl", "abl2"):
             import os as _os
             l2 = _os.environ.get("RECSYS_L2", "einsum")
             if _os.environ.get("RECSYS_FUSE_GATE"):
@@ -223,7 +223,7 @@ class FusedTower(keras.layers.Layer):
             else:                    # layer 2 batched einsum, then unstack into a list
                 ex = ops.relu(ops.einsum("beu,euv->bev", ops.reshape(e1, (-1, E, U1)), c(self.w2)) + c(self.b2))
                 self._exs = ex
-                self._exl = ops.unstack(ex, axis=1) if self.cfg.get("head_mode") != "nki5" else None
+                self._exl = ops.unstack(ex, axis=1) if self.cfg.get("head_mode") not in ("nki5", "nkih", "abl", "abl2") else None
             mode = "_done"
         if mode == "_done":
             pass
@@ -290,6 +290,27 @@ class FusedTower(keras.layers.Layer):
             t1 = ops.relu(ops.concatenate([ops.matmul(mix[:, t, :], c(self.wt)[t])[:, None, :] for t in range(T)], 1)
                           + c(self.bt))                                                  # [B, T, Ut]
             return ops.sum(t1 * c(self.wo), axis=-1) + c(self.bo)
+        if head == "abl2":
+            # timing ablation: bottom MLP kept, EXPERTS + gates + mixture + towers all removed.
+            # (9.33 - this) = XLA's in-step marginal cost of the region a fused experts+head kernel replaces.
+            y = ops.broadcast_to(ops.mean(h[:, :1], axis=-1, keepdims=True), (ops.shape(h)[0], T))
+            z = (ops.sum(c(self.w1)) + ops.sum(c(self.b1)) + ops.sum(c(self.w2)) + ops.sum(c(self.b2))
+                 + ops.sum(c(self.wg)) + ops.sum(c(self.bg)) + ops.sum(c(self.wt)) + ops.sum(c(self.bt))
+                 + ops.sum(c(self.wo)) + ops.sum(c(self.bo)))
+            return y + 0.0 * ops.cast(z, y.dtype)
+        if head == "abl":
+            # timing ablation only: no mixture / tower head (bound on what any head kernel can save)
+            ex = self._exs if getattr(self, "_exs", None) is not None else ops.stack(self._exl, axis=1)
+            _gl = getattr(self, "_glog", None)
+            glog = _gl if _gl is not None else ops.matmul(h, c(self.wg)) + c(self.bg)
+            y = ops.mean(ex[:, :T, :], axis=-1) + ops.mean(ops.reshape(glog, (-1, T, E)), axis=-1)
+            return y + 0.0 * (ops.sum(c(self.wt)) + ops.sum(c(self.bt)) + ops.sum(c(self.wo)) + ops.sum(c(self.bo)))
+        if head == "nkih":
+            # fused NKI head: softmax + mixture + task towers fwd / bwd in one kernel each (nki/head_kernel.py)
+            ex = self._exs if getattr(self, "_exs", None) is not None else ops.stack(self._exl, axis=1)
+            _gl = getattr(self, "_glog", None)
+            glog = _gl if _gl is not None else ops.matmul(h, c(self.wg)) + c(self.bg)
+            return nki_head(glog, ex, c(self.wt), c(self.bt), c(self.wo), c(self.bo), T, E)
         if head == "nki":
             mix = nki_mix(g, ex)                                             # NKI VectorE mixture fwd/bwd
         elif head == "fma2":
@@ -307,6 +328,25 @@ class FusedTower(keras.layers.Layer):
             # ex unstacked into a LIST of per-expert [B, U2]: autodiff of the per-expert uses produces a stack in
             # the backward instead of E pad + add pairs (device 18.2 -> 17.4 ms)
             exl = self._exl
+            if head == "fma5" and _os_env("RECSYS_ZMIX"):
+                # tower matmul before the mixture (linear): z_t = sum_e g_te (ex_e @ wt_t). One [B*E, U2] x
+                # [U2, T*Ut] TensorE matmul, then the T*E FMAs run on Ut (64) columns instead of U2 (128).
+                Ut = self.Ut
+                wcat = ops.concatenate([c(self.wt)[t] for t in range(T)], axis=1)          # [U2, T*Ut]
+                if _os_env("RECSYS_ZMIX") == "list":
+                    Zl = [ops.matmul(exl[e], wcat) for e in range(E)]                       # E x [B, T*Ut]
+                else:
+                    exs = self._exs if getattr(self, "_exs", None) is not None else ops.stack(exl, axis=1)
+                    Z = ops.reshape(ops.matmul(ops.reshape(exs, (-1, U2)), wcat), (-1, E, T * Ut))
+                    Zl = [Z[:, e] for e in range(E)]
+                outs = []
+                for t in range(T):
+                    zt = g[:, t, 0:1] * Zl[0][:, t * Ut:(t + 1) * Ut]
+                    for e in range(1, E):
+                        zt = zt + g[:, t, e:e + 1] * Zl[e][:, t * Ut:(t + 1) * Ut]
+                    t1 = ops.relu(zt + c(self.bt)[t])
+                    outs.append(ops.sum(t1 * c(self.wo)[t], axis=-1, keepdims=True) + c(self.bo)[t])
+                return ops.concatenate(outs, axis=-1)
             if head == "fma3":
                 mix = g[:, :, 0, None] * exl[0][:, None, :]
                 for e in range(1, E):
@@ -433,6 +473,91 @@ def fma_mix(g, ex):
 
 
 _MIX = {}
+
+
+def _os_env(k):
+    import os
+    return os.environ.get(k, "")
+
+
+_HEAD = {}
+
+
+def nki_head(glog, ex, wt, bt, wo, bo, T, E):
+    """logits [B, T] = towers(mixture(softmax(glog), ex)) via nki/head_kernel.py, custom VJP. Falls back to XLA
+    math (same formulas) on CPU or when B does not tile."""
+    import os
+    import jax
+    import jax.numpy as jnp
+    B = ex.shape[0]
+    U2 = ex.shape[-1]
+    Ut = wt.shape[-1]
+    ncores = 2 if os.environ.get("NEURON_LOGICAL_NC_CONFIG", "1") == "2" else 1
+    wt_, bt_, wo_, bo_ = wt, bt, wo, bo
+    exf = ex.reshape(B, E * U2)
+    if jax.default_backend() == "cpu" or B % (128 * ncores) != 0:
+        g = jax.nn.softmax(glog.reshape(B, T, E).astype(jnp.float32), axis=-1)
+        mix = jnp.einsum("bte,beu->btu", g, exf.reshape(B, E, U2).astype(jnp.float32))
+        a = jax.nn.relu(jnp.einsum("btu,tuv->btv", mix, wt_) + bt_)
+        return jnp.einsum("btv,tv->bt", a, wo_) + bo_
+    if "fn" not in _HEAD:
+        import sys
+        for _nd in (os.path.join(os.path.dirname(__file__), "..", "nki"), os.path.join(os.path.dirname(__file__), "..", "..", "nki")):
+            if os.path.isdir(_nd):
+                sys.path.insert(0, _nd)
+                break
+        from head_kernel import head_fwd, head_bwd
+
+        def call(k, *args):
+            return k[ncores](*args) if ncores > 1 else k(*args)
+
+        @jax.custom_vjp
+        def f(glog2, ex2, wt2, bt2, wo2):
+            return _fwd(glog2, ex2, wt2, bt2, wo2)[0]
+
+        def _fwd(glog2, ex2, wt2, bt2, wo2):
+            wtk = jnp.concatenate([wt2[t] for t in range(T)], 1).astype(jnp.bfloat16)          # [U2, T*Ut]
+            y, mix, aT, gs = call(head_fwd, ex2.astype(jnp.bfloat16), glog2.astype(jnp.float32), wtk,
+                                  bt2.T.astype(jnp.float32), wo2.T.astype(jnp.bfloat16), T, E, ncores)
+            return y, (ex2, gs, mix, aT, wt2, bt2, wo2)
+
+        def f_fwd(glog2, ex2, wt2, bt2, wo2):
+            return _fwd(glog2, ex2, wt2, bt2, wo2)
+
+        def f_bwd_xla(res, dy):
+            """XLA backward on the kernel's own saved fwd tensors (isolates the fwd kernel's cost)."""
+            ex2, gs, mix, aT, wt2, bt2, wo2 = res
+            B2 = ex2.shape[0]
+            g3 = gs.reshape(B2, T, E)
+            mix3 = mix.reshape(B2, T, U2).astype(jnp.float32)
+            z = jnp.einsum("btu,tuv->btv", mix3, wt2) + bt2
+            a_ = jax.nn.relu(z)
+            dz = (dy[:, :, None] * wo2[None]) * (z > 0)
+            dwt = jnp.einsum("btu,btv->tuv", mix3, dz)
+            dmix = jnp.einsum("btv,tuv->btu", dz, wt2)
+            X3 = ex2.reshape(B2, E, U2).astype(jnp.float32)
+            dex = jnp.einsum("bte,btu->beu", g3, dmix).reshape(B2, E * U2)
+            dgv = jnp.einsum("btu,beu->bte", dmix, X3)
+            dgl = (g3 * (dgv - jnp.sum(g3 * dgv, -1, keepdims=True))).reshape(B2, T * E)
+            return (dgl, dex.astype(ex2.dtype), dwt.astype(wt2.dtype), dz.sum(0).astype(bt2.dtype),
+                    jnp.einsum("btv,bt->tv", a_, dy).astype(wo2.dtype))
+
+        def f_bwd(res, dy):
+            ex2, gs, mix, aT, wt2, bt2, wo2 = res
+            wtT = jnp.concatenate([wt2[t].T for t in range(T)], 0).astype(jnp.bfloat16)        # [T*Ut, U2]
+            dex, dgl, dwt, dbt, dwo = call(head_bwd, dy.astype(jnp.float32), ex2.astype(jnp.bfloat16), gs, mix, aT,
+                                           wtT, wo2.reshape(1, T * Ut).astype(jnp.float32), T, E, ncores)
+            dwt = jnp.sum(dwt, 0)                                                              # [U2, T*Ut]
+            dwt = jnp.stack([dwt[:, t * Ut:(t + 1) * Ut] for t in range(T)])                   # [T, U2, Ut]
+            dbt = jnp.sum(dbt, 0).reshape(Ut, -1, T).sum(1).T                                  # [T, Ut]
+            dwo = jnp.sum(dwo, 0).reshape(Ut, -1, T).sum(1).T
+            return (dgl, dex.astype(ex2.dtype), dwt.astype(wt2.dtype),
+                    dbt.astype(bt2.dtype), dwo.astype(wo2.dtype))
+
+        f.defvjp(f_fwd, f_bwd if os.environ.get("RECSYS_HK_PART", "both") == "both" else f_bwd_xla)
+        _HEAD["fn"] = f
+    y = _HEAD["fn"](glog.astype(jnp.float32), exf, wt_, bt_, wo_)
+    return y + bo_
 
 
 def nki_mix(g, ex):

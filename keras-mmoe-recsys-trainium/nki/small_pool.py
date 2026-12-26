@@ -21,12 +21,28 @@ import nki.language as nl
 
 import os as _os
 P = 128
+# Static DMA (dge_mode=none) for compile-time-known transfers. DEFAULT OFF ("auto").
+# Standalone it is a clear win (emb_fwd 117->101 us, segsum 302->277, GpSimd to ~0), but IN THE REAL STEP it is
+# 41 % SLOWER (13.26 vs 9.24 ms fixed): the static descriptors are generated at NEFF load into a fixed ring that
+# the 4 ranks then contend on, and the step runs these kernels 100s of times per second rather than once.
+# Keep "none" only for isolated/standalone kernel runs.
+_DGE = {"none": nisa.dge_mode.none, "hw": nisa.dge_mode.hwdge, "sw": nisa.dge_mode.swdge,
+        "auto": nisa.dge_mode.unknown}[_os.environ.get("RECSYS_SP_DGE", "auto")]
 NT = 512
 SPLIT = _os.environ.get("RECSYS_SP_SPLIT", "0") == "1"     # PSUM->SBUF output copies on ScalarE (VectorE does the compares)
 
 
 def _eng(k):
     return (nisa.engine.scalar if (SPLIT and k % 2) else nisa.engine.vector)
+
+
+# compare-engine rotation for the one-hot builds: string of v/g/s, e.g. "vg" alternates VectorE / GpSimd
+_CMP = _os.environ.get("RECSYS_SP_CMP", "v")
+_EMAP = {"v": nisa.engine.vector, "g": nisa.engine.gpsimd, "s": nisa.engine.scalar}
+
+
+def _ceng(k):
+    return _EMAP[_CMP[k % len(_CMP)]]
 
 
 @nki.jit
@@ -38,17 +54,74 @@ def small_pool_fwd(slocT, sel, vidc, wexp, spans: tuple, ncores: int):
     pid = nl.program_id(0) if ncores > 1 else 0
     nst = BL // NT // ncores
     sel_s = nl.ndarray((NS, R), dtype=nl.float16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=sel_s, src=sel)
+    nisa.dma_copy(dst=sel_s, src=sel, dge_mode=_DGE)
     vc = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=vc, src=vidc)
+    nisa.dma_copy(dst=vc, src=vidc, dge_mode=_DGE)
     w_s = nl.ndarray((P, NB, C), dtype=nl.bfloat16, buffer=nl.sbuf)
     for k in range(NB):
-        nisa.dma_copy(dst=w_s[0:P, k, 0:C], src=wexp[k * P:(k + 1) * P, 0:C])
+        nisa.dma_copy(dst=w_s[0:P, k, 0:C], src=wexp[k * P:(k + 1) * P, 0:C], dge_mode=_DGE)
     for i in range(nst):
         n0 = (pid * nst + i) * NT
         st = nl.ndarray((NS, NT), dtype=nl.float16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=st, src=slocT[0:NS, n0:n0 + NT])
+        nisa.dma_copy(dst=st, src=slocT[0:NS, n0:n0 + NT], dge_mode=_DGE)
         oh = nl.ndarray((P, NB, NT), dtype=nl.bfloat16, buffer=nl.sbuf)          # onehotT: rows x samples
+        for k in range(NB):
+            ex = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=ex, stationary=sel_s[0:NS, k * P:(k + 1) * P], moving=st, accumulate=False)
+            nisa.tensor_scalar(dst=oh[0:P, k, 0:NT], data=ex, op0=nl.equal, operand0=vc[0:P, k:k + 1], engine=_ceng(k))
+        for q in range(NT // P):
+            ps = nl.ndarray((P, C), dtype=nl.float32, buffer=nl.psum)
+            for k in range(NB):
+                c0, c1 = (0, C) if k == 0 else spans[k]
+                nisa.nc_matmul(dst=ps[0:P, c0:c1], stationary=oh[0:P, k, q * P:(q + 1) * P],
+                               moving=w_s[0:P, k, c0:c1], accumulate=(k > 0))
+            o = nl.ndarray((P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=o, src=ps, engine=(nisa.engine.scalar if SPLIT else nisa.engine.vector))
+            nisa.dma_copy(dst=out[n0 + q * P:n0 + (q + 1) * P, 0:C], src=o, dge_mode=_DGE)
+    return out
+
+
+def wexp_chunks(fields, D):
+    """Static DMA plan for building wexp in-kernel from the compact table S [VS, D]: tuples
+    (block k, partition p0, rows n, S row s0, column c0) meaning wexp rows k*P+p0 .. +n = S[s0 .. s0+n] at cols c0."""
+    out, r, fo = [], 0, 0
+    for j, (v, h) in enumerate(fields):
+        for _ in range(h):
+            x = 0
+            while x < v:
+                k, p0 = divmod(r + x, P)
+                n = min(v - x, P - p0)
+                out.append((k, p0, n, fo + x, j * D))
+                x += n
+            r += v
+        fo += v
+    return tuple(out)
+
+
+@nki.jit
+def small_pool_fwd_s(slocT, sel, vidc, Sb, chunks: tuple, spans: tuple, ncores: int):
+    """small_pool_fwd with wexp built in SBUF from Sb [VS, D] bf16 (no XLA-side expansion before the call)."""
+    NS, BL = slocT.shape
+    R = sel.shape[1]
+    NB = R // P
+    Dd = Sb.shape[1]
+    C = max(c0 for _, _, _, _, c0 in chunks) + Dd
+    out = nl.ndarray((BL, C), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    pid = nl.program_id(0) if ncores > 1 else 0
+    nst = BL // NT // ncores
+    sel_s = nl.ndarray((NS, R), dtype=nl.float16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=sel_s, src=sel, dge_mode=_DGE)
+    vc = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=vc, src=vidc, dge_mode=_DGE)
+    w_s = nl.ndarray((P, NB, C), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(dst=w_s, value=0.0)
+    for k, p0, n, s0, c0 in chunks:
+        nisa.dma_copy(dst=w_s[p0:p0 + n, k, c0:c0 + Dd], src=Sb[s0:s0 + n, 0:Dd], dge_mode=_DGE)
+    for i in range(nst):
+        n0 = (pid * nst + i) * NT
+        st = nl.ndarray((NS, NT), dtype=nl.float16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=st, src=slocT[0:NS, n0:n0 + NT], dge_mode=_DGE)
+        oh = nl.ndarray((P, NB, NT), dtype=nl.bfloat16, buffer=nl.sbuf)
         for k in range(NB):
             ex = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum)
             nisa.nc_matmul(dst=ex, stationary=sel_s[0:NS, k * P:(k + 1) * P], moving=st, accumulate=False)
@@ -61,7 +134,7 @@ def small_pool_fwd(slocT, sel, vidc, wexp, spans: tuple, ncores: int):
                                moving=w_s[0:P, k, c0:c1], accumulate=(k > 0))
             o = nl.ndarray((P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
             nisa.tensor_copy(dst=o, src=ps, engine=(nisa.engine.scalar if SPLIT else nisa.engine.vector))
-            nisa.dma_copy(dst=out[n0 + q * P:n0 + (q + 1) * P, 0:C], src=o)
+            nisa.dma_copy(dst=out[n0 + q * P:n0 + (q + 1) * P, 0:C], src=o, dge_mode=_DGE)
     return out
 
 
@@ -76,9 +149,9 @@ def small_pool_bwd(g, slocT, sel, vidr, spans: tuple, packs: tuple, ncores: int)
     pid = nl.program_id(0) if ncores > 1 else 0
     nst = BL // NT // ncores
     sel_s = nl.ndarray((NS, R), dtype=nl.float16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=sel_s, src=sel)
+    nisa.dma_copy(dst=sel_s, src=sel, dge_mode=_DGE)
     vr = nl.ndarray((P, R), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=vr, src=vidr)
+    nisa.dma_copy(dst=vr, src=vidr, dge_mode=_DGE)
     accA = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum)
     accB = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum)
     accs = (accA, accB)
@@ -86,7 +159,7 @@ def small_pool_bwd(g, slocT, sel, vidr, spans: tuple, packs: tuple, ncores: int)
     for i in range(nst):
         n0 = (pid * nst + i) * NT
         st = nl.ndarray((NS, NT), dtype=nl.float16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=st, src=slocT[0:NS, n0:n0 + NT])
+        nisa.dma_copy(dst=st, src=slocT[0:NS, n0:n0 + NT], dge_mode=_DGE)
         for q in range(NT // P):
             oh = nl.ndarray((P, R), dtype=nl.bfloat16, buffer=nl.sbuf)           # sample-major one-hot
             for c in range((R + NT - 1) // NT):
@@ -94,9 +167,10 @@ def small_pool_bwd(g, slocT, sel, vidr, spans: tuple, packs: tuple, ncores: int)
                 ex = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum)
                 nisa.nc_matmul(dst=ex[0:P, 0:r1 - r0], stationary=st[0:NS, q * P:(q + 1) * P],
                                moving=sel_s[0:NS, r0:r1], accumulate=False)
-                nisa.tensor_tensor(dst=oh[0:P, r0:r1], data1=ex[0:P, 0:r1 - r0], data2=vr[0:P, r0:r1], op=nl.equal)
+                nisa.tensor_tensor(dst=oh[0:P, r0:r1], data1=ex[0:P, 0:r1 - r0], data2=vr[0:P, r0:r1], op=nl.equal,
+                                   engine=_ceng(c))
             gs = nl.ndarray((P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.dma_copy(dst=gs, src=g[n0 + q * P:n0 + (q + 1) * P, 0:C])
+            nisa.dma_copy(dst=gs, src=g[n0 + q * P:n0 + (q + 1) * P, 0:C], dge_mode=_DGE)
             for k in range(NB):
                 c0, c1 = spans[k]
                 bank, off = packs[k]
@@ -106,7 +180,7 @@ def small_pool_bwd(g, slocT, sel, vidr, spans: tuple, packs: tuple, ncores: int)
     for bank in range(2):
         o = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=o, src=accs[bank])
-        nisa.dma_copy(dst=gw[pid, 0:P, bank * NT:(bank + 1) * NT], src=o)
+        nisa.dma_copy(dst=gw[pid, 0:P, bank * NT:(bank + 1) * NT], src=o, dge_mode=_DGE)
     return gw
 
 

@@ -615,6 +615,13 @@ class PrecompLoader:
         return out
 
 
+# Keys the fused step actually reads. `uq` (UP int64 = 2.1 MB/batch, 32 % of the H2D payload) is produced by
+# the host prep for the owner plan but is NEVER read on device -- it was being transferred every step.
+_STEP_KEYS = ("loc", "inv32", "w", "dense", "label", "slocT", "sloc", "sraw", "perm", "cont", "ends")
+if not SHARD:                      # the replicated-table path gathers with uq instead of loc
+    _STEP_KEYS = _STEP_KEYS + ("uq",)
+
+
 class ShmLoader:
     """Rank 0 runs the prep (worker threads, prep_torch4 = all ranks in one pass) and writes each rank's slice into a
     ring of shared-memory slots; ranks 1..W-1 read theirs. Per-slot seq numbers / acks in a small control array."""
@@ -655,6 +662,9 @@ class ShmLoader:
             self.ctl = shared_memory.SharedMemory(name=cname)
         self.seq = np.ndarray((_SHM_SLOTS,), np.int64, self.ctl.buf, 0)            # batch index in each slot
         self.ack = np.ndarray((WORLD,), np.int64, self.ctl.buf, 8 * _SHM_SLOTS)    # last batch consumed per rank
+        # only ring the keys a consumer rank actually uses: "U" is read from the header, and `uq` is
+        # never sent to device on the sharded path (measured), so copying it into shm is pure memcpy.
+        self._ring_keys = [k for k in self.offs if k == "U" or k in _STEP_KEYS]
         self.dist = os.environ.get("RECSYS_T_DISTPROD", "0") == "1"      # every rank produces i % W == RANK (measured slower: dispatch contention)
         if RANK == 0 or self.dist:
             self.next, self.lock = (RANK if self.dist else 0), threading.Lock()
@@ -700,7 +710,7 @@ class ShmLoader:
             print(json.dumps({"event": "prod", "i": i, "ack_wait_ms": round((t1 - t0) * 1e3, 2),
                               "prep_ms": round((t2 - t1) * 1e3, 2), "pid": os.getpid()}), flush=True)
         for r in range(WORLD):
-            for k in self.offs:
+            for k in self._ring_keys:
                 self._view(slot, r, k)[...] = o[k][r]
         self.seq[slot] = i
 
@@ -732,7 +742,7 @@ class ShmLoader:
                 time.sleep(0.0002)
             o = _prep_all4(self._batch(i))
             for r in range(WORLD):
-                for k in self.offs:
+                for k in self._ring_keys:
                     self._view(slot, r, k)[...] = o[k][r]
             self.seq[slot] = i                                   # publish (after the data writes)
 
@@ -1589,10 +1599,17 @@ def _tick(name, t0):
 _PIN = os.environ.get("RECSYS_T_PIN") == "1"
 
 
+def _dev_keys(p):
+    if os.environ.get("RECSYS_T_ALLKEYS", "0") == "1":
+        return [k for k in p if k != "U"]
+    return [k for k in p if k != "U" and k in _STEP_KEYS]
+
+
 def to_dev(p):
+    ks = _dev_keys(p)
     if _PIN:
-        return {k: torch.from_numpy(v).pin_memory().to(DEV, non_blocking=True) for k, v in p.items() if k != "U"}
-    return {k: torch.from_numpy(v).to(DEV, non_blocking=True) for k, v in p.items() if k != "U"}
+        return {k: torch.from_numpy(p[k]).pin_memory().to(DEV, non_blocking=True) for k in ks}
+    return {k: torch.from_numpy(p[k]).to(DEV, non_blocking=True) for k in ks}
 
 
 _NEXT = [None]
@@ -1825,9 +1842,13 @@ def step_fused_k(ps, ts):
     return losses
 
 
-def stack_dev(ps):
-    """One H2D per key for K batches: np.stack on host, then a single non_blocking copy."""
-    keys = [k for k in ps[0] if k != "U"]
+def stack_dev(ps, keys=None):
+    """One H2D per key for K batches: np.stack on host, then a single non_blocking copy.
+    Only the keys the device step consumes are transferred (RECSYS_T_ALLKEYS=1 restores the old behaviour)."""
+    if keys is None:
+        keys = [k for k in ps[0] if k != "U"]
+        if os.environ.get("RECSYS_T_ALLKEYS", "0") != "1":
+            keys = [k for k in keys if k in _STEP_KEYS]
     return {k: torch.from_numpy(np.stack([p[k] for p in ps])).to(DEV, non_blocking=True) for k in keys}
 
 
@@ -2028,7 +2049,7 @@ def _batches():
         yield fx[i % len(fx)]
 
 
-HOST = {"wait": 0.0, "step": 0.0}
+HOST = {"wait": 0.0, "step": 0.0, "h2d": 0.0, "loss": 0.0}
 _DEVRES = os.environ.get("RECSYS_T_DEVRES") == "1" and isinstance(loader, PrecompLoader) and FUSED
 if _DEVRES:
     _dbs = loader.device_batches()
@@ -2079,16 +2100,31 @@ if FUSED and KSTEP > 1 and not _DEVRES:
     i = 0
     _grp = [_pn] + [next(_it) for _ in range(KSTEP - 1)]        # _pn = batch 0 (already pulled above)
     _tdev = stack_dev(_grp)
+    # 2-groups-ahead H2D (RECSYS_T_H2D_KAHEAD=2, default): issue group n+1's copies BEFORE queueing group n's
+    # step, so the non_blocking H2D has the whole step to land instead of being waited on at the next iteration.
+    _KAHEAD = int(os.environ.get("RECSYS_T_H2D_KAHEAD", "1"))   # 2 = pre-issue before the step: measured a wash
+    _pend = None
     while i + KSTEP <= total:
         _h0 = time.perf_counter()
         _nxt = [next(_it, None) for _ in range(KSTEP)] if i + 2 * KSTEP <= total else None
         _h1 = time.perf_counter()
+        if _KAHEAD >= 2 and _nxt is not None:
+            _pend = stack_dev(_nxt)                         # issue BEFORE the step call
+        _h15 = time.perf_counter()
         losses = step_fused_k(_grp, _tdev)
-        if _nxt is not None:
+        _h2 = time.perf_counter()
+        if _KAHEAD >= 2:
+            _tdev_n = _pend
+        elif _nxt is not None:
             _tdev_n = stack_dev(_nxt)                       # next group's H2D after this group is queued
+        _h3 = time.perf_counter()
+        if _KAHEAD >= 2:
+            _h2, _h3 = _h2 - (_h15 - _h1), _h3 - (_h15 - _h1)   # attribute the pre-issue to h2d, not step
         if i >= 20:
             HOST["wait"] += _h1 - _h0
-            HOST["step"] += time.perf_counter() - _h1
+            HOST["step"] += _h2 - _h1
+            HOST["h2d"] += _h3 - _h2
+            HOST["loss"] += 0.0
         for k in range(KSTEP):
             j = i + k
             if j < 3 or (j + 1) % a.log_every == 0 or j == total - 1:
@@ -2148,6 +2184,8 @@ if os.environ.get("RECSYS_DUMP") and RANK == 0:
              table=(table.data if isinstance(table, nn.Parameter) else table)[:V, :D].cpu().numpy())
 log(event="host", rank=RANK, loader_wait_ms=round(HOST["wait"] * 1e3 / max(1, total - 20), 2),
     step_call_ms=round(HOST["step"] * 1e3 / max(1, total - 20), 2),
+    h2d_ms=round(HOST.get("h2d", 0.0) * 1e3 / max(1, total - 20), 2),
+    loss_sync_ms=round(HOST.get("loss", 0.0) * 1e3 / max(1, total - 20), 2),
     **({f"fused_{k}_ms": round(v * 1e3 / max(1, FPROF["n"]), 2) for k, v in FPROF.items() if k != "n"} if FUSED else {}))
 log(event="done", steps=total, wall_s=round(wall, 1), **({"prof_ms_per_step": {k: round(v * 1e3 / max(1, total - 5), 2) for k, v in PROF.items()}} if PROF else {}))
 evaluate("final")

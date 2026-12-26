@@ -23,6 +23,13 @@ import nki.language as nl
 
 P = 128
 import os as _os
+# Static DMA (dge_mode=none) for compile-time-known transfers. DEFAULT OFF ("auto").
+# Standalone it is a clear win (emb_fwd 117->101 us, segsum 302->277, GpSimd to ~0), but IN THE REAL STEP it is
+# 41 % SLOWER (13.26 vs 9.24 ms fixed): the static descriptors are generated at NEFF load into a fixed ring that
+# the 4 ranks then contend on, and the step runs these kernels 100s of times per second rather than once.
+# Keep "none" only for isolated/standalone kernel runs.
+_DGE = {"none": nisa.dge_mode.none, "hw": nisa.dge_mode.hwdge, "sw": nisa.dge_mode.swdge,
+        "auto": nisa.dge_mode.unknown}[_os.environ.get("RECSYS_SEG_DGE", "auto")]
 D = int(_os.environ.get("RECSYS_EMB_DIM", "16"))
 MB = int(_os.environ.get("RECSYS_SEG_MB", "16"))
 G = P * MB
@@ -32,7 +39,7 @@ VEC = _os.environ.get("RECSYS_SEG_VEC", "1") == "1"   # broadcast scan / fix-up 
 def _gather_rows(src, idx_hbm, off):
     """[P, MB*D] tile: row (p, m) = src[idx_hbm[off + p*MB + m]] (DMA batching; index tile read column-major)."""
     ld = nl.ndarray((P, MB), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ld, src=idx_hbm.ap(pattern=[[1, P], [P, MB]], offset=off))
+    nisa.dma_copy(dst=ld, src=idx_hbm.ap(pattern=[[1, P], [P, MB]], offset=off), dge_mode=_DGE)
     it = nl.ndarray((P, MB), dtype=nl.int32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=it, data=ld, op0=nl.add, operand0=0)
     x = nl.ndarray((P, MB * D), dtype=nl.float32, buffer=nl.sbuf)
@@ -57,7 +64,7 @@ def _scan_chunks(grow, perm, cont, scanned, carry_hbm, c_start, n_chunks, pid):
         x = xs[ci_]
         x3 = x.reshape((P, MB, D))
         cf = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=cf, src=cont.ap(pattern=[[MB, P], [1, MB]], offset=base))      # cf[p, m] = cont[base+p*MB+m]
+        nisa.dma_copy(dst=cf, src=cont.ap(pattern=[[MB, P], [1, MB]], offset=base), dge_mode=_DGE)      # cf[p, m] = cont[base+p*MB+m]
         cz = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=cz, src=cf)
         nisa.memset(dst=cz[0:P, 0:1], value=0.0)                                         # break at partition start
@@ -119,7 +126,7 @@ def _scan_chunks(grow, perm, cont, scanned, carry_hbm, c_start, n_chunks, pid):
         nisa.nc_transpose(dst=ct_ps, data=carry)
         ct = nl.ndarray((1, D), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=ct, src=ct_ps)
-        nisa.dma_copy(dst=carry_hbm[pid:pid + 1, :], src=ct)
+        nisa.dma_copy(dst=carry_hbm[pid:pid + 1, :], src=ct, dge_mode=_DGE)
 
 
 @nki.jit
@@ -130,13 +137,13 @@ def segsum_scan(grow, perm, cont, ends, umax: int):
     red = nl.ndarray((umax, D), dtype=nl.float32, buffer=nl.shared_hbm)
     z = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(dst=z, value=0.0)
-    nisa.dma_copy(dst=scanned.ap(pattern=[[D, P], [1, D]], offset=N * D), src=z)        # zero rows N .. N+127
+    nisa.dma_copy(dst=scanned.ap(pattern=[[D, P], [1, D]], offset=N * D), src=z, dge_mode=_DGE)        # zero rows N .. N+127
     _scan_chunks(grow, perm, cont, scanned, None, 0, NC, 0)
     rs = [_gather_rows(scanned, ends, 0)]
     for g in range(umax // G):
         if g + 1 < umax // G:
             rs.append(_gather_rows(scanned, ends, (g + 1) * G))
-        nisa.dma_copy(dst=red.ap(pattern=[[MB * D, P], [1, MB * D]], offset=g * G * D), src=rs[g])
+        nisa.dma_copy(dst=red.ap(pattern=[[MB * D, P], [1, MB * D]], offset=g * G * D), src=rs[g], dge_mode=_DGE)
     return red
 
 
@@ -171,13 +178,13 @@ def segsum_scan_lnc2(grow, perm, cont, ends, umax: int):
     if pid == 0:
         z = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(dst=z, value=0.0)
-        nisa.dma_copy(dst=scanned.ap(pattern=[[D, P], [1, D]], offset=N * D), src=z)
+        nisa.dma_copy(dst=scanned.ap(pattern=[[D, P], [1, D]], offset=N * D), src=z, dge_mode=_DGE)
     _scan_chunks(grow, perm, cont, scanned, carry_hbm, pid * H, NC - H if pid == 1 else H, pid)
     nisa.core_barrier(data=scanned, cores=(0, 1))
     nisa.core_barrier(data=carry_hbm, cores=(0, 1))          # every cross-core-written tensor needs its own barrier
     if pid == 1:
         c0 = nl.ndarray((1, D), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=c0, src=carry_hbm[0:1, :])
+        nisa.dma_copy(dst=c0, src=carry_hbm[0:1, :], dge_mode=_DGE)
         onesrow = nl.ndarray((1, P), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(dst=onesrow, value=1.0)
         c0bp = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.psum)
@@ -193,7 +200,7 @@ def segsum_scan_lnc2(grow, perm, cont, ends, umax: int):
         for f in range(min(FIX_CHUNKS, NC - H)):
             base = (H + f) * G
             cf = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=cf, src=cont.ap(pattern=[[MB, P], [1, MB]], offset=base))
+            nisa.dma_copy(dst=cf, src=cont.ap(pattern=[[MB, P], [1, MB]], offset=base), dge_mode=_DGE)
             mloc = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)                 # within-partition prefix prod
             nisa.tensor_tensor_scan(dst=mloc, data0=cf, data1=zeros_mb, initial=1.0, op0=nl.multiply, op1=nl.add)
             allc_ps = nl.ndarray((1, P), dtype=nl.float32, buffer=nl.psum)
@@ -213,18 +220,18 @@ def segsum_scan_lnc2(grow, perm, cont, ends, umax: int):
             mask = nl.ndarray((P, MB), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=mask, data=mloc, op0=nl.multiply, operand0=prevc)
             sc = nl.ndarray((P, MB * D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=sc, src=scanned.ap(pattern=[[MB * D, P], [1, MB * D]], offset=base * D))
+            nisa.dma_copy(dst=sc, src=scanned.ap(pattern=[[MB * D, P], [1, MB * D]], offset=base * D), dge_mode=_DGE)
             sc3 = sc.reshape((P, MB, D))
             for d in range(D):
                 nisa.scalar_tensor_tensor(dst=sc3[0:P, 0:MB, d], data=mask, op0=nl.multiply,
                                           operand0=c0b[0:P, d:d + 1], op1=nl.add, operand1=sc3[0:P, 0:MB, d])
-            nisa.dma_copy(dst=scanned.ap(pattern=[[MB * D, P], [1, MB * D]], offset=base * D), src=sc)
+            nisa.dma_copy(dst=scanned.ap(pattern=[[MB * D, P], [1, MB * D]], offset=base * D), src=sc, dge_mode=_DGE)
     nisa.core_barrier(data=scanned, cores=(0, 1))
     ng = umax // G
     for g in range(ng):
         if g % 2 == pid:
             r = _gather_rows(scanned, ends, g * G)
-            nisa.dma_copy(dst=red.ap(pattern=[[MB * D, P], [1, MB * D]], offset=g * G * D), src=r)
+            nisa.dma_copy(dst=red.ap(pattern=[[MB * D, P], [1, MB * D]], offset=g * G * D), src=r, dge_mode=_DGE)
     return red
 
 

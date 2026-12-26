@@ -16,6 +16,13 @@ import nki.language as nl
 
 P = 128
 import os as _os
+# Static DMA (dge_mode=none) for compile-time-known transfers. DEFAULT OFF ("auto").
+# Standalone it is a clear win (emb_fwd 117->101 us, segsum 302->277, GpSimd to ~0), but IN THE REAL STEP it is
+# 41 % SLOWER (13.26 vs 9.24 ms fixed): the static descriptors are generated at NEFF load into a fixed ring that
+# the 4 ranks then contend on, and the step runs these kernels 100s of times per second rather than once.
+# Keep "none" only for isolated/standalone kernel runs.
+_DGE = {"none": nisa.dge_mode.none, "hw": nisa.dge_mode.hwdge, "sw": nisa.dge_mode.swdge,
+        "auto": nisa.dge_mode.unknown}[_os.environ.get("RECSYS_EMB_DGE", "auto")]
 D = int(_os.environ.get("RECSYS_EMB_DIM", "16"))
 
 
@@ -44,7 +51,7 @@ def emb_fwd(table, fid, w, hot: tuple):
         base = (pid * nt + t_ * K) * P                     # first sample of this K-tile group
         # gather reads the index tile column-major: ldT[p', c'] must equal fid_flat[base*FT + c'*P + p']
         ldT = nl.ndarray((P, K * FT), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=ldT, src=fid.ap(pattern=[[1, P], [P, K * FT]], offset=base * FT))
+        nisa.dma_copy(dst=ldT, src=fid.ap(pattern=[[1, P], [P, K * FT]], offset=base * FT), dge_mode=_DGE)
         it = nl.ndarray((P, K * FT), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=it, data=ldT, op0=nl.add, operand0=0)
         rows = nl.ndarray((P, K * FT * D), dtype=nl.float32, buffer=nl.sbuf)
@@ -59,7 +66,7 @@ def emb_fwd(table, fid, w, hot: tuple):
                               src=table.ap(pattern=[[D, P * (c1 - c0)], [1, D]], vector_offset=itc, indirect_dim=0))
         # rows[p, (k*FT + s)*D : +D] = table[fid[base + p*K + k, s]]
         wt = nl.ndarray((P, K * FT), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=wt, src=w.ap(pattern=[[K * FT, P], [1, K * FT]], offset=base * FT))
+        nisa.dma_copy(dst=wt, src=w.ap(pattern=[[K * FT, P], [1, K * FT]], offset=base * FT), dge_mode=_DGE)
         rows3 = rows.reshape((P, K * FT, D))
         nisa.tensor_tensor(dst=rows3, data1=rows3, data2=wt.expand_dim(2).broadcast(2, D), op=nl.multiply)
         if all(h == 1 for h in hot):
@@ -87,5 +94,5 @@ def emb_fwd(table, fid, w, hot: tuple):
                                            op=nl.add, axis=2)
                     if f < F:
                         s0 += hot[f]
-        nisa.dma_copy(dst=pooled.ap(pattern=[[K * F * D, P], [1, K * F * D]], offset=base * F * D), src=out)
+        nisa.dma_copy(dst=pooled.ap(pattern=[[K * F * D, P], [1, K * F * D]], offset=base * F * D), src=out, dge_mode=_DGE)
     return pooled

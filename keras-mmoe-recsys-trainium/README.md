@@ -147,7 +147,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs | 13.2 ms | **7.4M samples/s** | 0.7312 | 0.7538 | 0.908 |
+| PyTorch path, 3 epochs | 12.9 ms | **7.6M samples/s** | 0.7312 | 0.7538 | 0.908 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -165,8 +165,11 @@ How it is built:
 - **A C host input pipeline** (`recsys/_native/prep_fast.c`). Rank 0 deduplicates each global batch once, for
   all ranks, and hands each rank its slice through a shared-memory ring. Batches are reshuffled every epoch.
 - **4 training steps per compiled call** (`RECSYS_T_KSTEP=4`), which amortizes Python dispatch.
+- **Only the tensors the device step reads are transferred.** The host preparation also produces a batch-unique
+  id list used to build the owner plan; it is never read on the device when the table is sharded. Not sending it
+  (and not copying it through the shared-memory ring) removed 2.1 MB per step per rank: 13.6 to 12.9 ms.
 - AUC matches the JAX path (JAX in the same run: 0.7314 / 0.7539 / 0.900).
-- The remaining gap to the JAX path (13.2 vs 9.9 ms) is host-side: torch-neuronx's Python dispatch of the step's
+- The remaining gap to the JAX path (12.9 vs 9.9 ms) is host-side: torch-neuronx's Python dispatch of the step's
   4 kernels plus input preparation on a 12-vCPU host. Device time is about 10 ms on both.
 - `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (set by the trainer) stops the runtime's completion threads
   from busy-polling host cores.
