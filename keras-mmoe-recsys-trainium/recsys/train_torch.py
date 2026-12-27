@@ -423,7 +423,7 @@ def _prep_shard_all(ix, only=None):
             orr = _rank_slice(ix64, invg, r_)
         orr["perm"], orr["cont"], orr["ends"] = perm[r_].copy(), cont[r_].copy(), ends[r_].copy()
         u = o["uq"][r_ * US:(r_ + 1) * US]
-        orr["loc"] = np.where(u < V, u // WORLD, VL + np.arange(US)).astype(np.int64)
+        orr["loc"] = np.where(u < V, u // WORLD, VL + np.arange(US)).astype(_LOC_DT)
         orr["U"] = int(U)
         orr["uq"] = o["uq"]
         outs.append(orr)
@@ -459,6 +459,10 @@ SHM = os.environ.get("RECSYS_T_SHM", "1") == "1" and WORLD > 1 and a.table == "s
 _SHM_SLOTS = int(os.environ.get("RECSYS_T_SLOTS", "8"))
 
 
+# loc holds row indices < VL+US (~131k): int32 is sufficient and halves its H2D (0.52 -> 0.26 MB/rank/batch).
+_LOC_DT = np.int32 if os.environ.get("RECSYS_T_LOC32", "1") == "1" else np.int64
+
+
 def _slice_spec():
     """(name, shape, dtype) of each per-rank array produced by prep_torch4 for ONE rank."""
     NS = len(SSLOTS) if SMALL_F else 0
@@ -466,7 +470,7 @@ def _slice_spec():
     return [("w", (BL, PFT), np.float32), ("inv32", (BL, PFT), np.int32), ("dense", (BL, ND), np.float32),
             ("label", (BL, T), np.float32), sl, ("uq", (UP,), np.int64),
             ("perm", (OWN_CAP,), np.int32), ("cont", (OWN_CAP,), np.float32), ("ends", (US,), np.int32),
-            ("loc", (US,), np.int64), ("U", (1,), np.int64)]
+            ("loc", (US,), _LOC_DT), ("U", (1,), np.int64)]
 
 
 def _prep_all4(ix):
@@ -491,7 +495,8 @@ def _prep_all4(ix):
     tl["epoch"] += 1
     ix64 = np.ascontiguousarray(ix, dtype=np.int64)
     NS = len(SSLOTS) if SMALL_F else 0
-    o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec()}
+    _skip_uq = SHARD and os.environ.get("RECSYS_T_ALLKEYS", "0") != "1"   # uq is not consumed on the sharded path
+    o = {k: np.empty((WORLD,) + sh, dt) for k, sh, dt in _slice_spec() if not (_skip_uq and k == "uq")}
     invg = np.empty(B * PFT, np.int32)
     uq = np.empty(UP, np.int64)
     if _RAWROW and "pt7" not in _CL:
@@ -511,7 +516,8 @@ def _prep_all4(ix):
     ov = lib.owner_plan(invg.ctypes.data, B * PFT, WORLD, UP, OWN_CAP, o["perm"].ctypes.data, o["cont"].ctypes.data,
                         o["ends"].ctypes.data, tl["ostart"].ctypes.data, tl["otmp"].ctypes.data)
     assert ov == 0
-    o["uq"][:] = uq[None, :]
+    if not _skip_uq:
+        o["uq"][:] = uq[None, :]                    # 8.4 MB broadcast; skipped when no rank reads it
     u = uq.reshape(WORLD, US)
     o["loc"][:] = np.where(u < V, u // WORLD, VL + np.arange(US)[None, :])
     o["U"][:] = U
@@ -590,6 +596,8 @@ class PrecompLoader:
             o = _prep_all4(self.idx[i])
             for r in range(WORLD):
                 for k, (off, sh, dt) in self.offs.items():
+                    if k not in o:                    # e.g. uq, not produced when no rank consumes it
+                        continue
                     base = i * self.per_rank + off
                     np.ndarray(sh, dt, mms[r], base)[...] = o[k][r]
         for m in mms:
@@ -664,7 +672,7 @@ class ShmLoader:
         self.ack = np.ndarray((WORLD,), np.int64, self.ctl.buf, 8 * _SHM_SLOTS)    # last batch consumed per rank
         # only ring the keys a consumer rank actually uses: "U" is read from the header, and `uq` is
         # never sent to device on the sharded path (measured), so copying it into shm is pure memcpy.
-        self._ring_keys = [k for k in self.offs if k == "U" or k in _STEP_KEYS]
+        self._ring_keys = [k for k in self.offs if k == "U" or k in _STEP_KEYS]   # subset _prep_all4 produces
         self.dist = os.environ.get("RECSYS_T_DISTPROD", "0") == "1"      # every rank produces i % W == RANK (measured slower: dispatch contention)
         if RANK == 0 or self.dist:
             self.next, self.lock = (RANK if self.dist else 0), threading.Lock()
@@ -738,12 +746,20 @@ class ShmLoader:
             if i >= self.steps:
                 return
             slot = i % _SHM_SLOTS
+            _t0 = time.perf_counter()
             while int(self.ack.min()) < i - _SHM_SLOTS:          # slot still held by a rank that has not consumed it
                 time.sleep(0.0002)
+            _t1 = time.perf_counter()
             o = _prep_all4(self._batch(i))
+            _t2 = time.perf_counter()
             for r in range(WORLD):
                 for k in self._ring_keys:
                     self._view(slot, r, k)[...] = o[k][r]
+            if os.environ.get("RECSYS_T_PRODLOG") == "1" and i % 50 == 0:
+                print(json.dumps({"event": "prod", "i": i, "ack_wait_ms": round((_t1 - _t0) * 1e3, 2),
+                                  "prep_ms": round((_t2 - _t1) * 1e3, 2),
+                                  "ring_ms": round((time.perf_counter() - _t2) * 1e3, 2),
+                                  "tid": threading.get_native_id()}), flush=True)
             self.seq[slot] = i                                   # publish (after the data writes)
 
     def _read(self, slot):
