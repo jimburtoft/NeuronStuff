@@ -147,7 +147,7 @@ and AUC evaluation as the JAX trainer. Measured on trn2.3xlarge, SDK 2.34, 2026-
 
 | Run | Step | Throughput (steady state) | `is_click` AUC | `long_view` AUC | `is_like` AUC |
 |---|---|---|---|---|---|
-| PyTorch path, 3 epochs | 12.8 ms | **7.7M samples/s** | 0.7312 | 0.7538 | 0.908 |
+| PyTorch path, 3 epochs | 12.7 ms | **7.8M samples/s** | 0.7311 | 0.7538 | 0.907 |
 
 How it is built:
 - **One compiled graph per step.** The whole training step is one `torch.compile` region: gather,
@@ -171,6 +171,10 @@ How it is built:
   The owner-row index list is also sent as int32 rather than int64, since the indices are well under 2^31.
   Together these put the step within about 1.2 ms of its device-bound floor, which is the host-to-device
   transfer of the remaining 18 MB per step.
+- **The experts stay a list of `[B, U2]` tensors rather than one stacked `[B, E, U2]`.** Stacking puts the
+  expert axis between the batch axis and the contraction axis, so every consumer of that tensor has to be
+  laid out again on device; mixing with two-dimensional broadcast multiply-adds avoids it. This removed about
+  a quarter of the compiled graph's size.
 - AUC matches the JAX path (JAX in the same run: 0.7314 / 0.7539 / 0.900).
 - The remaining gap to the JAX path (12.8 vs 9.9 ms) is host-side: torch-neuronx's Python dispatch of the step's
   4 kernels plus input preparation on a 12-vCPU host. Device time is about 10 ms on both.

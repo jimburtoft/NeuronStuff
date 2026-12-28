@@ -1138,24 +1138,42 @@ class TorchTower(nn.Module):
                 else:
                     x_ = lyr(x_)
             return x_
-        ex = torch.stack([seq(x, e) for e in self.experts], 1)              # [B, E, U2] bf16
+        # RECSYS_T_EXLIST=1: keep the experts as a LIST of [B, U2] and mix with 2-D FMAs, the way the JAX path
+        # does. Stacking to [B, E, U2] puts E between the batch and the contraction axis, so every consumer of
+        # `ex` needs a relayout -- the profile attributes 0.29 ms of fwd TE transposes to this line (torch 0.336
+        # vs JAX 0.108 ms of tower-fwd transposes).
+        _exlist = os.environ.get("RECSYS_T_EXLIST", "1") == "1"
+        exl = [seq(x, e) for e in self.experts]                             # E x [B, U2] bf16
+        ex = torch.stack(exl, 1) if not _exlist else exl[0]                 # [B, E, U2]; placeholder if _exlist
         outs = []
         if _GATES1:     # all task gates as ONE matmul [H, T*E] (standalone tower 8.79 -> 8.36 ms)
-            Tn, En = len(self.gates), ex.shape[1]
+            Tn, En = len(self.gates), len(exl)
             Wg = torch.cat([g.weight for g in self.gates], 0).to(bf)
             bg = torch.cat([g.bias for g in self.gates], 0).to(bf)
             gall = torch.softmax(torch.nn.functional.linear(x, Wg, bg).float().reshape(-1, Tn, En), -1).to(bf)
             if _NKIMIX is not None:                 # NKI mixture fwd / bwd (VectorE, one read of each expert row)
-                mix = _NKIMIX(gall, ex)                                 # [B, T, U2] bf16
+                mix = _NKIMIX(gall, torch.stack(exl, 1) if _exlist else ex)                                 # [B, T, U2] bf16
                 for t, tw in enumerate(self.towers):
                     outs.append(seq(mix[:, t], tw))
                 return torch.cat(outs, -1)
             for t, tw in enumerate(self.towers):
-                outs.append(seq((gall[:, t].unsqueeze(-1) * ex).sum(1), tw))
+                if _exlist:                       # 2-D broadcast FMAs on [B, U2] (no 3-D reduction)
+                    g_t = gall[:, t]
+                    mt = g_t[:, 0:1] * exl[0]
+                    for k in range(1, len(exl)):
+                        mt = mt + g_t[:, k:k + 1] * exl[k]
+                    outs.append(seq(mt, tw))
+                else:
+                    outs.append(seq((gall[:, t].unsqueeze(-1) * ex).sum(1), tw))
             return torch.cat(outs, -1)
         for g, tw in zip(self.gates, self.towers):
             gt = torch.softmax(L(x, g).float(), -1).to(bf)
-            mt = (gt.unsqueeze(-1) * ex).sum(1)
+            if _exlist:
+                mt = gt[:, 0:1] * exl[0]
+                for k in range(1, len(exl)):
+                    mt = mt + gt[:, k:k + 1] * exl[k]
+            else:
+                mt = (gt.unsqueeze(-1) * ex).sum(1)
             outs.append(seq(mt, tw))
         return torch.cat(outs, -1)
 
@@ -1764,6 +1782,15 @@ if FUSED:
         _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
     _SC_T = torch.from_numpy(np.ascontiguousarray(SSLOTS, dtype=np.int64)).to(DEV)
     _SV_T = torch.from_numpy(np.ascontiguousarray(S_VOC, dtype=np.int32)).to(DEV)
+    # RECSYS_T_CAUTOGRAD=1: compiled autograd would trace the backward into the SAME dynamo graph as the
+    # forward. BROKEN on torch 2.14 + this step: "IndexError: list index out of range" at
+    # `aot0_primals_10 = call_aot_bwd_prologue[84]` inside the AOT backward prologue -- an upstream defect in
+    # compiled_autograd's prologue indexing, not our code. Kept behind the flag for retesting on a newer torch.
+    if os.environ.get("RECSYS_T_CAUTOGRAD") == "1":
+        try:
+            torch._dynamo.config.compiled_autograd = True
+        except Exception:  # noqa: BLE001
+            pass
     _c_fused = torch.compile(_fused_step, backend=CB) if CB else _fused_step
     KSTEP = int(os.environ.get("RECSYS_T_KSTEP", "1"))
 
