@@ -112,7 +112,7 @@ Versions in the environment after the install:
 | Component | Version |
 |---|---|
 | vllm | `0.32.0` |
-| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `1081723` or later) |
+| vllm-neuron | `0.32.0.1.3.0` (branch `mistral-trn2-0.32` @ `1081723` or later; `3bf56d6` adds two opt-in fused-add switches that measured slower) |
 | vllm-neuron-contrib-mistral | `0.1.0` (from the branch's `contrib/models/mistral`) |
 | transformers | `5.17.0` |
 | nki | `0.8.0` |
