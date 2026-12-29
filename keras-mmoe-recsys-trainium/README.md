@@ -98,6 +98,28 @@ non-zero value means the throughput number is not trustworthy.
 
 Criteo AUC is measured on the first 1M validation rows.
 
+### Fast path on Criteo_x1 (2026-12-29, emb 16, one full device)
+The same fast path on a differently shaped model: one task instead of three, 26 single-hot fields instead of 39
+slots with multi-hot, and no field small enough for the dense small-table kernel.
+
+| Global batch | ms/step | **samples/s** | AUC |
+|---|---|---|---|
+| 49,152 | 7.84 | 6,270,674 | 0.77804 |
+| **98,304** | **14.45** | **6,802,279** | 0.77968 |
+| 196,608 | 29.05 | 6,768,722 | - |
+
+That is **7.8x** the basic path's 4-core Criteo figure, against **14.6x** on KuaiRand. The smaller multiple is
+expected and tells you where the speedups come from:
+- Criteo's starting point was already better (874k vs 598k samples/s): single-hot fields need no pooling, so
+  there was less overhead to remove.
+- The dense small-table kernel contributes nothing here, because no Criteo field has a small enough vocabulary.
+  On KuaiRand it covers 32 of 35 fields.
+
+Per-lever check at batch 98,304 on Criteo: removing `--head-mode fma5` costs 27 %, removing `--tower fused`
+costs 14 %, and `--adam-flat` is neutral (+1 % without it). The tower levers matter *more* on a single-task
+model, where the tower is a larger share of the step. Treat `--adam-flat` as a per-model choice, not a default
+win.
+
 - **Throughput** is steady state: the median of the logged training intervals. Use the `samples_per_s` field of the
   `train` events. The `done` event's whole-run average also counts the one-time graph compilation and the evaluation
   passes.
