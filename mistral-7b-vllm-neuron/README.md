@@ -305,19 +305,22 @@ Results on one trn2.3xlarge for a short-request workload: input p50 269 / p99 1,
 (random prompts drawn from a log-normal fit, the same requests for every configuration, concurrency doubled until two
 steps gain less than 5 %):
 
-| | Stock | Real-peak admission | + packed prefill | All four |
-|---|---:|---:|---:|---:|
-| Peak output tok/s | 273 | 332 | 438 | **605** (2.2x) |
-| Requests/s at peak | 9.6 | 12.1 | 15.9 | **22.0** |
-| Time per output token, one request | 22.2 ms | 22.2 ms | 22.2 ms | **14.4 ms** |
-| TTFT p50 / p99 at 64 concurrent | 3.1 s / 5.2 s | 345 ms / 4.4 s | 328 ms / 3.1 s | **226 ms / 2.0 s** |
-| GSM8K (1,319, greedy) | 95.9 % | | | 95.2 % |
+| | Stock | Real-peak admission | + packed prefill | All four | + the three 24B kernels below |
+|---|---:|---:|---:|---:|---:|
+| Peak output tok/s | 273 | 332 | 438 | 605 | **666** (2.4x) |
+| Requests/s at peak | 9.6 | 12.1 | 15.9 | 22.0 | **24.2** |
+| Time per output token, one request | 22.2 ms | 22.2 ms | 22.2 ms | 14.4 ms | **11.8 ms** |
+| Time per output token, 8 concurrent | | | | 27.7 ms | **23.0 ms** |
+| TTFT p50 / p99 at 64 concurrent | 3.1 s / 5.2 s | 345 ms / 4.4 s | 328 ms / 3.1 s | 226 ms / 2.0 s | **212 ms / 1.8 s** |
+| GSM8K (1,319, greedy) | 95.9 % | | | 95.2 % | 95.5 % |
 
 Packed prefill matters more here than for the long 7B shapes above (+40 % at peak) because the prompts are short
 and the answers tiny, so prefill dominates. An fp32 Hugging Face reference accepted 100 % of 200 greedy answers with
 all four options, both one at a time and at 64 concurrent.
 
 ### 24B-specific kernels
+
+The three kernels are also proposed upstream for the contrib model in [vllm-project/vllm-neuron#345](https://github.com/vllm-project/vllm-neuron/pull/345). Without this branch's scheduler options (packed prefill, real-peak admission) they still cut TPOT (29.7 -> 23.9 ms at 8 concurrent), but peak throughput then stays near 430 tok/s.
 
 Three NKI kernels on the branch are tuned for this model's exact shapes (TP4, LNC2; each is a vendored copy of the
 nkilib kernel reached only through an exact-config guard, so every other shape keeps the stock kernel). Same
