@@ -1774,6 +1774,8 @@ if FUSED:
         except Exception:  # noqa: BLE001
             pass
     _LEAVES = os.environ.get("RECSYS_T_LEAVES", "1") == "1"
+    # NOTE: torch-neuronx release notes list torch.func among the unsupported APIs. This path measures faster
+    # at K=1 but is off by default and should not be treated as a supported configuration.
     _FUNC = os.environ.get("RECSYS_T_FUNC") == "1"
     _GDUMP = os.environ.get("RECSYS_T_GDUMP") == "1"
     _GD = []
@@ -1782,10 +1784,13 @@ if FUSED:
         _S_LEAF = S_tab.detach().clone().requires_grad_(True)     # the small table itself as a grad leaf
     _SC_T = torch.from_numpy(np.ascontiguousarray(SSLOTS, dtype=np.int64)).to(DEV)
     _SV_T = torch.from_numpy(np.ascontiguousarray(S_VOC, dtype=np.int32)).to(DEV)
-    # RECSYS_T_CAUTOGRAD=1: compiled autograd would trace the backward into the SAME dynamo graph as the
-    # forward. BROKEN on torch 2.14 + this step: "IndexError: list index out of range" at
-    # `aot0_primals_10 = call_aot_bwd_prologue[84]` inside the AOT backward prologue -- an upstream defect in
-    # compiled_autograd's prologue indexing, not our code. Kept behind the flag for retesting on a newer torch.
+    # RECSYS_T_CAUTOGRAD=1: compiled autograd traces the backward into the same graph as the forward, which is
+    # the structural fix for this backend emitting several graphs per training step.
+    # STATUS (torch 2.14.0 / torch-neuronx 2.14.3.1.4): works at world=1, fails at world>1 with
+    # "IndexError: list index out of range" inside the generated AOT backward prologue. The prologue is built
+    # with fewer arguments than the graph indexes, and its opaque-object list is empty even though the graph
+    # contains NKI custom ops. Reported upstream; kept behind this flag for retesting on a newer release.
+    # Off by default: nothing here depends on it, and it has no measured speedup for this model.
     if os.environ.get("RECSYS_T_CAUTOGRAD") == "1":
         try:
             torch._dynamo.config.compiled_autograd = True

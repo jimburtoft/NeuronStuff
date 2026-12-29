@@ -62,7 +62,9 @@ Reference run on CPU with identical math, useful as an accuracy baseline on any 
 python recsys/train.py --data ~/data/kuairand1k --out runs/cpu --batch 4096 --emb-dim 12 --pad-id 0 --epochs 1 --platform cpu
 ```
 
-## What to expect (measured on trn2.3xlarge, SDK 2.34, 2026-12-16)
+## What to expect (measured on trn2.3xlarge, SDK 2.34)
+
+### Basic path (2026-12-16)
 Each row is one epoch. AUC is on the full validation split, compared against the same code on CPU with the same seed
 and data order.
 
@@ -70,6 +72,23 @@ and data order.
 |---|---|---|---|---|---|
 | KuaiRand MMoE, batch 4,096 | 1 | 0.7339 (CPU 0.7340) | 0.7564 (CPU 0.7564) | 0.9173 (CPU 0.9170) | 23.3 ms/step, **176k samples/s** |
 | KuaiRand MMoE, batch 16,384 | 4 | 0.7326 (CPU 0.7323) | 0.7553 (CPU 0.7549) | 0.9104 (CPU 0.9112) | 27.4 ms/step, **598k samples/s** |
+
+### Fast path, batch sweep (2026-12-29, emb 16, one full device = 4 cores)
+Production data order: the batch order is reshuffled every epoch. Throughput is the median of the logged
+training intervals after step 100.
+
+| Global batch | ms/step | **samples/s** | `is_click` | `long_view` | `is_like` |
+|---|---|---|---|---|---|
+| 24,576 | 4.48 | 5,490,881 | 0.7347 | 0.7568 | 0.9140 |
+| 49,152 | 6.57 | 7,478,710 | 0.7358 | 0.7579 | 0.9156 |
+| **98,304** | **11.24** | **8,742,061** | 0.7365 | 0.7584 | 0.9199 |
+| 196,608 | 23.07 | 8,521,792 | 0.7369 | 0.7590 | 0.9209 |
+| 393,216 | 49.18 | 7,996,039 | 0.7372 | 0.7592 | 0.9236 |
+
+Throughput peaks at batch 98,304 and declines after it. Note that the unique-row cap (`--up-cap`) has to grow
+with the batch: above 98,304 the default 262,144 overflows every step, which silently drops rows. The runs above
+196,608 use `--up-cap 524288` and `1048576`. Watch the `up_overflow_steps` field in the `done` log record -- a
+non-zero value means the throughput number is not trustworthy.
 
 | Run | NeuronCores | AUC (Trainium / CPU) | Train throughput |
 |---|---|---|---|
