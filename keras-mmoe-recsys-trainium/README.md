@@ -108,6 +108,10 @@ slots with multi-hot, and no field small enough for the dense small-table kernel
 | **98,304** | **14.45** | **6,802,279** | 0.77968 |
 | 196,608 | 29.05 | 6,768,722 | - |
 
+Those rows were taken with six input workers. With the pipeline sized for Criteo's field count (see below) the
+98,304 step is **12.99 ms, 7,567,667 samples/s**, and the device-bound figure -- the same step with the input
+pipeline taken out of the picture -- is **11.55 ms, 8,511,169 samples/s**.
+
 That is **7.8x** the basic path's 4-core Criteo figure, against **14.6x** on KuaiRand. The smaller multiple is
 expected and tells you where the speedups come from:
 - Criteo's starting point was already better (874k vs 598k samples/s): single-hot fields need no pooling, so
@@ -151,7 +155,26 @@ per row, about 80 % singletons), which is the other half of why the same kernel 
 here. Measure your own ratio before assuming either shape.
 
 Note also that the host cannot pre-sum the duplicates: it knows which rows are unique and how often they
-occur, but the per-position gradient only exists on the device.
+occur, but the per-position gradient only exists on the device. A related idea -- one unsegmented prefix sum
+and then `prefix[end] - prefix[start-1]` per segment -- is implementable but a bad trade here twice over: it
+moves work off the vector engine (idle) onto the gather path (the bottleneck), and subtracting two large
+prefixes to recover a small difference loses accuracy. At 551k positions an fp32 running prefix reaches about
+9.1 while a typical segment sums to 0.038, leaving roughly 0.2 % error against the segmented scan's 1e-7.
+
+### Size the input pipeline to the field shape
+`--workers` needs to match how much deduplication work the model creates, and the right value is **not** the
+same across models:
+
+| | best `--workers` | ms/step | loader wait at 6 workers |
+|---|---|---|---|
+| KuaiRand (3 sparse slots) | 6 | 9.82 | 0.21 ms |
+| Criteo (26 single-hot slots) | 8-10 | 12.99 | **9.0 ms** |
+
+Criteo asks the host to deduplicate 26 fields per global batch against KuaiRand's 3, so six producer threads
+cannot keep up and the device idles 9 ms per step waiting for input. Raising it to 10 removes the wait
+entirely (0.3 ms) and takes the step from 13.54 to 12.99 ms. Twelve is slightly worse -- the host has 12 vCPUs.
+**Check `loader_wait_ms` in the `host` log record before tuning anything on the device:** a large value means
+you are measuring your input pipeline, not the accelerator.
 
 - **Throughput** is steady state: the median of the logged training intervals. Use the `samples_per_s` field of the
   `train` events. The `done` event's whole-run average also counts the one-time graph compilation and the evaluation

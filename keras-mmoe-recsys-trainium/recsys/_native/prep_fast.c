@@ -309,7 +309,15 @@ int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32
         int32_t *ec = ends + (int64_t)c * us;
         memcpy(pc, tmp + b, sizeof(int32_t) * n);
         for (int64_t j = n; j < cap; j++) pc[j] = (int32_t)(j % NT);   /* distinct rows: avoid same-address gathers (cont=0, never read) */
-        for (int64_t j = 0; j < cap; j++) cc[j] = 0.0f;
+        /* cont: positions 0..n-1 carry the run structure, n..cap-1 are padding and must be 0.
+           Fill the live range with 1 and punch the run BOUNDARIES to 0, instead of zeroing cap
+           floats and then setting ~n of them to 1. For single-hot data (long runs, mean 14.7 on
+           Criteo) most of cont is 1, so this writes far less; memset is also vectorised, where the
+           old per-element 0.0f loop was not. The padding tail is a single memset. */
+        if (n > 0) {
+            for (int64_t j = 0; j < n; j++) cc[j] = 1.0f;
+        }
+        if (cap > n) memset(cc + n, 0, sizeof(float) * (size_t)(cap - n));
         int64_t prev = b;
         for (int32_t k = 0; k < us; k++) {
             int64_t ke = start[k0 + k];
@@ -319,7 +327,7 @@ int64_t owner_plan(const int32_t *inv, int64_t NT, int32_t DP, int32_t UP, int32
             if (lb > n) lb = n;
             if (le > lb) {
                 ec[k] = (int32_t)(le - 1);
-                for (int64_t j = lb + 1; j < le; j++) cc[j] = 1.0f;
+                cc[lb] = 0.0f;                        /* first position of each run starts a new segment */
             } else {
                 ec[k] = cap + (k % 128);              /* the kernel zeroes rows cap..cap+127; spread the reads */
             }
