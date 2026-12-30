@@ -31,7 +31,11 @@ import os as _os
 _DGE = {"none": nisa.dge_mode.none, "hw": nisa.dge_mode.hwdge, "sw": nisa.dge_mode.swdge,
         "auto": nisa.dge_mode.unknown}[_os.environ.get("RECSYS_SEG_DGE", "auto")]
 D = int(_os.environ.get("RECSYS_EMB_DIM", "16"))
-MB = int(_os.environ.get("RECSYS_SEG_MB", "16"))
+# Sorted positions per partition. Chunk G = P*MB. MB=32 measured faster than 16 on a many-slot workload
+# (Criteo_x1, 26 single-hot slots, N/core = 638,976: 14.50 -> 14.31-14.46 ms/step) and neutral on a
+# few-slot one (KuaiRand, 3 sparse slots: 11.37 vs 11.34). Larger chunks mean fewer cross-partition
+# carry fix-ups per step; MB=8 is clearly worse (16.29 ms) and MB=64 turns back down (14.56).
+MB = int(_os.environ.get("RECSYS_SEG_MB", "32"))
 G = P * MB
 VEC = _os.environ.get("RECSYS_SEG_VEC", "1") == "1"   # broadcast scan / fix-up instead of per-column loops
 

@@ -120,6 +120,22 @@ costs 14 %, and `--adam-flat` is neutral (+1 % without it). The tower levers mat
 model, where the tower is a larger share of the step. Treat `--adam-flat` as a per-model choice, not a default
 win.
 
+**Where the remaining Criteo time goes.** Removing one stage at a time from the 14.4 ms step: the row update
+costs 0.13 ms, the whole backward other than the segment-sum is essentially free, the scatter 0.71 ms, and the
+**segment-sum 2.46 ms (17 %)**. The indirect gather -- which looks like the expensive part, since it carries
+all 26 fields -- costs almost nothing.
+
+The reason is structural. The segment-sum's work scales with the number of sorted positions it reduces, which
+is (batch x sparse slots) / cores. KuaiRand sends only 3 slots down that path, because the dense small-table
+kernel absorbs 32 of its 35 fields; Criteo sends all 26, because every Criteo vocabulary is far too large for
+that kernel. That is **8.7x more segment-sum work per step** (638,976 sorted positions per core vs 73,728),
+and it is most of why a single-hot, large-vocabulary model does not reach the same throughput. If your model
+looks like Criteo, expect the segment-sum to be your largest single cost.
+
+`RECSYS_SEG_MB` tunes it: the scan processes `128 x MB` sorted positions per chunk, so a larger `MB` means
+fewer cross-partition carry fix-ups. The default is 32, measured against 8 (16.29 ms), 16 (14.50) and 64
+(14.56) on Criteo; on KuaiRand 16 and 32 are equivalent.
+
 - **Throughput** is steady state: the median of the logged training intervals. Use the `samples_per_s` field of the
   `train` events. The `done` event's whole-run average also counts the one-time graph compilation and the evaluation
   passes.
