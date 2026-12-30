@@ -5,11 +5,11 @@ Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-G
 | | **A. Recommended: Neuron SDK 2.34** | **B. Neuron SDK 2.33** |
 |---|---|---|
 | DLAMI | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0* | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.x* |
-| vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.3.0 | 0.29.0 / 0.29.0.1.2.0 |
-| Install | [`jimburtoft/vllm-neuron@muse-glimmer-0.32-full`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32-full): vllm-neuron 0.32.0.1.3.0 plus scheduler and runner changes, plus the model as a contrib package | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): vllm-neuron 0.29.0.1.2.0 plus the model and the same kinds of changes |
-| 128 / 128 peak output | **2,389 tok/s** | 1,919 tok/s |
-| 1024 / 1024 peak output | **2,334 tok/s** | not measured |
-| Single request, time per output token | **18.4 ms** | 18.9 ms |
+| vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.4.0 (Model Runner V2) | 0.29.0 / 0.29.0.1.2.0 |
+| Install | [`jimburtoft/vllm-neuron@muse-glimmer-0.32.1.4-v2`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32.1.4-v2): vllm-neuron 0.32.0.1.4.0 plus scheduler and runner changes (Model Runner V2), plus the model as a contrib package | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): vllm-neuron 0.29.0.1.2.0 plus the model and the same kinds of changes |
+| 128 / 128 peak output | **2,287 tok/s** | 1,919 tok/s |
+| 1024 / 1024 peak output | **2,329 tok/s** | not measured |
+| Single request, time per output token | **18.9 ms** | 18.9 ms |
 | GSM8K, chat, greedy | 96.1 % (all 1,319) | 93.0 % (200) |
 | Long context (32k, FP8 KV), DFlash | not yet | yes |
 
@@ -51,18 +51,19 @@ free -g                            # about 63 GB swap
 ### Path A: SDK 2.34
 
 ```bash
-source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate   # vllm 0.32.0, vllm-neuron 0.32.0.1.3.0
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate   # vllm 0.32.0 (the branch replaces vllm-neuron)
 
-git clone -b muse-glimmer-0.32-full https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-muse
-pip install --no-deps --force-reinstall ~/vllm-neuron-muse
+git clone -b muse-glimmer-0.32.1.4-v2 https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-muse
+pip install --no-deps --force-reinstall ~/vllm-neuron-muse                          # vllm-neuron 0.32.0.1.4.0 + changes
 pip install --no-deps --no-build-isolation -e ~/vllm-neuron-muse/contrib/models/muse_glimmer
 rm -rf ~/.cache/neuron_libtorch     # the compile cache does not notice code changes; start clean
 
 python -c "import vllm_neuron, muse_glimmer_neuron, os; from vllm_neuron import envs; print(os.path.dirname(muse_glimmer_neuron.__file__), hasattr(envs, 'VLLM_NEURON_SWA_RING'))"   # must print True
 ```
 
-- **`--force-reinstall`** is required. The branch keeps the DLAMI plugin's version number, so a plain `pip install` installs nothing.
+- **`--force-reinstall`** makes sure the branch replaces the DLAMI's vllm-neuron 0.32.0.1.3.0. The branch is based on the vllm-neuron `v0.32.0.1.4.0` tag, which uses the same vLLM 0.32.0.
 - **`--no-deps`** keeps the DLAMI's pinned torch, vllm and nki.
+- The previous path A branch, [`muse-glimmer-0.32-full`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32-full) (vllm-neuron 0.32.0.1.3.0, Model Runner V1), still works with the same serve command minus `VLLM_USE_V2_MODEL_RUNNER`; it is 4-5 % faster on 128-token prompts and equal elsewhere.
 - The second `pip install` adds the model as a vLLM plugin (`muse_glimmer_neuron`). It is the contrib folder of [vllm-project/vllm-neuron#292](https://github.com/vllm-project/vllm-neuron/pull/292).
 
 ### Path B: SDK 2.33
@@ -108,6 +109,7 @@ export VLLM_NEURON_BARRIER_TIMEOUT=28800            # FP8 prefill graphs take lo
 export VLLM_NEURON_SWA_REAL_ADMISSION=1 VLLM_NEURON_SWA_EARLY_FREE=1 VLLM_NEURON_SWA_RING=1
 export VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8
 export MUSE_GLIMMER_ATTN_TKG=main MUSE_GLIMMER_MLP_TKG=dr   # the newer decode attention and FP8 double_row MLP kernels
+export VLLM_USE_V2_MODEL_RUNNER=1                          # Model Runner V2
 
 vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-size 4 \
   --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 128 \
@@ -128,6 +130,7 @@ vllm serve ~/models/Muse-Glimmer-30B --served-model-name muse --tensor-parallel-
 The first start compiles for about 100 minutes; later starts reuse `~/.cache/neuron_libtorch`.
 
 - **Set the variables in the shell that runs `vllm serve`.** The API server and the engine processes both need `MUSE_GLIMMER_IMPL`. Without it, the package serves its plain-PyTorch reference implementation, validated only at `--max-model-len 2048` and one sequence.
+- **`VLLM_USE_V2_MODEL_RUNNER=1`** selects Model Runner V2. The server log prints `standalone V2 Neuron model runner` and `SWA ring enabled on 3`; if either line is missing, the env var did not reach the server.
 - **`NEURON_SKIP_EFA_AFFINITY=1`** is required on trn2.3xlarge, which has no EFA device. Without it vllm-neuron 0.32 stops at startup with `No EFA device found`.
 - **Keep the hybrid KV cache manager on** (the vLLM default). With the sliding-window ring, `--disable-hybrid-kv-cache-manager` is 18 % slower.
 - **Packed prefill and reproducibility.** With `VLLM_NEURON_MAX_PREFILLS_PER_BATCH=8`, a prompt's prefill runs in a step it shares with other prompts, so its numerics depend on what else is in that step. Greedy output is the same from run to run at a fixed request order, but under concurrent load it can differ between runs: measured with Mistral-7B on the same stack, 119/200 chat prompts gave identical 128-token outputs across two concurrency-64 runs (193/200 with packing off). The differences are bf16-rounding size, and accuracy is unchanged (98-99 % of tokens within 1 nat of an fp32 reference, either way). If you need bit-reproducible greedy output, unset `VLLM_NEURON_MAX_PREFILLS_PER_BATCH`. It costs throughput on short prompts.
@@ -138,19 +141,19 @@ Measured on trn2.3xlarge with this config (`vllm bench serve`, random dataset, `
 
 | Workload (in / out tokens) | Output tok/s at concurrency 32 / 64 / 128 / 256 |
 |---|---|
-| 128 / 128 | 1,076 / 1,653 / 2,362 / **2,389** |
-| 128 / 512 | 1,215 / 1,976 / **3,086** / 3,085 |
-| 1024 / 256 | 797 / 1,073 / 1,299 / **1,303** |
-| 1024 / 1024 | 1,096 / 1,689 / 2,329 / **2,334** |
-| 2048 / 128 | 380 / 433 / 466 / **466** |
-| 2048 / 512 | 790 / 1,050 / 1,268 / **1,269** |
+| 128 / 128 | 1,079 / 1,648 / 2,258 / **2,287** |
+| 128 / 512 | 1,216 / 1,976 / 2,925 / **2,935** |
+| 1024 / 256 | 802 / 1,079 / 1,307 / **1,308** |
+| 1024 / 1024 | 1,097 / 1,691 / 2,324 / **2,329** |
+| 2048 / 128 | 383 / 436 / 468 / **469** |
+| 2048 / 512 | 793 / 1,056 / 1,272 / **1,274** |
 
-- Time per output token at concurrency 1 / 16 / 32: 18.4 / 24.2 / 27.3 ms.
+- Time per output token at concurrency 1 / 16 / 32 (128 / 512): 18.9 / 22.5 / 25.7 ms.
 - GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %.
 - **`MUSE_GLIMMER_MLP_TKG=dr`** quantizes the decode MLP activations to FP8 per token. On GSM8K-1319 it scored 96.1 % against 96.4 % without it (no significant difference, paired test). Unset it for the closest match to the BF16-activation MLP; peak throughput is about 9 % lower.
 - **`decode_context_length_buckets` [1024, 2048, 4096]** lets short contexts skip the full 4096-token KV read in the full-attention layers (+8 % peak). A longer list does not fit device memory at this KV cap.
 
-The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-0.32-full/contrib/models/muse_glimmer/README.md). Keep `MUSE_GLIMMER_KV_PACKED` off: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size.
+The model's switches are environment variables; the full list is in the [contrib model README](https://github.com/jimburtoft/vllm-neuron/blob/muse-glimmer-0.32.1.4-v2/contrib/models/muse_glimmer/README.md). Keep `MUSE_GLIMMER_KV_PACKED` off: the packed FP8 K layout makes single-request decode 4x slower at this sliding-window size.
 
 ### Without the fork: the released vLLM-Neuron 0.32 plugin
 
@@ -321,14 +324,14 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 
 | Config | Prompts with all 16 tokens equal to HF |
 |---|---|
-| FP8 MLP + FP8 KV + FP8 decode-MLP activations (path A, recommended) | 57/66 |
+| FP8 MLP + FP8 KV + FP8 decode-MLP activations (path A, recommended) | 60/66 (57/66 on the Model Runner V1 branch) |
 | FP8 MLP + FP8 KV (released plugin + model package) | 58/66 |
 | BF16 (path B) | 66/66 |
 | FP8 MLP (path B) | 61-63/66 |
 | FP8 MLP + FP8 KV (path B) | 58-59/66 |
 
 - The prompt token ids and the first generated token matched HF on every prompt in every config.
-- Every divergence was a near-tie: HF's top two tokens were within the FP8 noise. The path A recommended config quantizes the decode MLP activations to FP8 too (`MUSE_GLIMMER_MLP_TKG=dr`); its 9 divergences are all near-ties, and its GSM8K (1,319 questions) is within 0.3 points of the BF16-activation MLP.
+- Every divergence was a near-tie: HF's top two tokens were within the FP8 noise. The path A recommended config quantizes the decode MLP activations to FP8 too (`MUSE_GLIMMER_MLP_TKG=dr`); its 6 divergences are all near-ties, and its GSM8K (1,319 questions) is within 0.3 points of the BF16-activation MLP.
 - FP8 is close to BF16 but not identical, so run a task-level eval on your data before relying on it.
 - With packed prefill on (path A recommended config, path B as well), greedy output under concurrent load is not bit-reproducible between runs; see "Packed prefill and reproducibility" in 5A.
 
