@@ -133,8 +133,25 @@ and it is most of why a single-hot, large-vocabulary model does not reach the sa
 looks like Criteo, expect the segment-sum to be your largest single cost.
 
 `RECSYS_SEG_MB` tunes it: the scan processes `128 x MB` sorted positions per chunk, so a larger `MB` means
-fewer cross-partition carry fix-ups. The default is 32, measured against 8 (16.29 ms), 16 (14.50) and 64
-(14.56) on Criteo; on KuaiRand 16 and 32 are equivalent.
+fewer and larger gather descriptors. The default is 32, measured on Criteo against 8 (16.29 ms), 16 (14.50),
+48 (14.28) and 64 (14.51); 96 and above fail outright with *"exceeding the maximum allowed execution time
+limit"*, so 32 is a real optimum rather than the end of a ramp. On KuaiRand 16 and 32 are equivalent.
+
+Profiling the kernel on its own shows why `MB` is the knob that matters: of 249 us at `MB=32`, **GpSimd
+accounts for 196 us** -- that is descriptor generation for the batched gathers, not arithmetic (the vector
+engine uses 110 us). The cost is indexing and moving rows, so the useful lever is fewer, larger descriptors
+per position.
+
+One thing that does *not* work: skipping positions that are alone in their segment. It sounds appealing, but
+the duplication profile rules it out. Per core on a 98,304 batch, Criteo has 551,258 positions over 37,468
+unique rows (**14.7 positions per row**), and only **4 %** of positions are the only member of their segment --
+the hottest single row appears over 48,000 times in one batch, and the top 1 % of segments hold 70 % of all
+positions. A singleton fast path would still scan 96 % of the work. KuaiRand is the opposite (1.24 positions
+per row, about 80 % singletons), which is the other half of why the same kernel costs 0.1 ms there and 2.5 ms
+here. Measure your own ratio before assuming either shape.
+
+Note also that the host cannot pre-sum the duplicates: it knows which rows are unique and how often they
+occur, but the per-position gradient only exists on the device.
 
 - **Throughput** is steady state: the median of the logged training intervals. Use the `samples_per_s` field of the
   `train` events. The `done` event's whole-run average also counts the one-time graph compilation and the evaluation
