@@ -85,7 +85,11 @@ training intervals after step 100.
 | 196,608 | 23.07 | 8,521,792 | 0.7369 | 0.7590 | 0.9209 |
 | 393,216 | 49.18 | 7,996,039 | 0.7372 | 0.7592 | 0.9236 |
 
-Throughput peaks at batch 98,304 and declines after it. Note that the unique-row cap (`--up-cap`) has to grow
+Throughput peaks at batch 98,304 and declines after it. These rows were measured before the segment-sum chunk
+default changed (`RECSYS_SEG_MB`, see below); with the current default the 98,304 step is **10.98-11.10 ms,
+8.86-8.95M samples/s** over repeated runs, and the AUC is unchanged.
+
+Note that the unique-row cap (`--up-cap`) has to grow
 with the batch: above 98,304 the default 262,144 overflows every step, which silently drops rows. The runs above
 196,608 use `--up-cap 524288` and `1048576`. Watch the `up_overflow_steps` field in the `done` log record -- a
 non-zero value means the throughput number is not trustworthy.
@@ -99,6 +103,8 @@ non-zero value means the throughput number is not trustworthy.
 Criteo AUC is measured on the first 1M validation rows.
 
 ### Fast path on Criteo_x1 (2026-12-29, emb 16, one full device)
+Run it with `./run_criteo_fast.sh` (downloads and prepares Criteo on first use).
+
 The same fast path on a differently shaped model: one task instead of three, 26 single-hot fields instead of 39
 slots with multi-hot, and no field small enough for the dense small-table kernel.
 
@@ -388,6 +394,7 @@ routing.
 | `run_kuairand.sh` | One-shot: install, download, prepare, train, evaluate (basic path) |
 | `run_kuairand_fast.sh` | The same, with the fast path (4 cores, NKI kernels, 3 epochs) |
 | `run_kuairand_torch.sh` | The PyTorch path (torch-neuronx, 4 NeuronCores via torchrun, NKI kernels via `nki_op`) |
+| `run_criteo_fast.sh` | The fast path on Criteo_x1 (single task, 26 large-vocabulary single-hot fields) |
 | `recsys/train_torch.py` | PyTorch trainer: same data / model / optimizers / eval as `train.py`; flags not used by the run script are experimental |
 | `nki/` | NKI kernels for the fast path (`emb_fwd`, `small_pool`, `segsum_scan`; others are experimental options) |
 | `recsys/_native/` | C host prep for the fast path, compiled on first use |
