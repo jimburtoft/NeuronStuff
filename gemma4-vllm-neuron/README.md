@@ -17,14 +17,15 @@ The model code is the vllm-neuron **contrib model `contrib/models/gemma4`**. The
 **[vllm-project/vllm-neuron#306](https://github.com/vllm-project/vllm-neuron/pull/306)**, an open pull request to the
 upstream repository. This guide installs it from the PR branch,
 [`jimburtoft/vllm-neuron@gemma4-e-variants-pr`](https://github.com/jimburtoft/vllm-neuron/tree/gemma4-e-variants-pr),
-**pinned to commit `d7ea951`** (the PR head when this guide was written), on top of the DLAMI's stock vllm-neuron
+**pinned to commit `b546fc2`** (the PR head on 2026-12-31), on top of the DLAMI's stock vllm-neuron
 `0.32.0.1.3.0`. The contrib README there has every setting, the accuracy method and the full measurements:
-**[contrib/models/gemma4/README.md](https://github.com/jimburtoft/vllm-neuron/blob/d7ea951/contrib/models/gemma4/README.md)**.
+**[contrib/models/gemma4/README.md](https://github.com/jimburtoft/vllm-neuron/blob/b546fc2/contrib/models/gemma4/README.md)**.
 Vision and audio inputs are not implemented (text in, text out).
 
 The commands below were run as written on a fresh `trn2.3xlarge` and a fresh `trn2.48xlarge` from that DLAMI on
 2026-12-31, by copying each command block out of this page unchanged; the exceptions are listed under
-[Verbatim run](#verbatim-run-2026-12-31). That run changed the E2B / E4B recipe (step 6).
+[Verbatim run](#verbatim-run-2026-12-31). That run found an issue in the sliding-window prefill kernel on E2B / E4B /
+Gemma 3 1B; it is fixed at `b546fc2`, and the install and E4B steps were run again at that commit (same section).
 
 Measured on 2026-12-31 in that run (single request, chat endpoint, BF16, contrib at `d7ea951`; details in
 [Performance](#performance)):
@@ -106,7 +107,7 @@ df -h /data
 ```bash
 source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
 git clone -b gemma4-e-variants-pr https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-gemma4
-cd ~/vllm-neuron-gemma4 && git checkout d7ea951
+cd ~/vllm-neuron-gemma4 && git checkout b546fc2
 pip install -e contrib/models/gemma4
 cd ~
 ```
@@ -130,7 +131,7 @@ Versions in the environment (unchanged DLAMI packages):
 | Component | Version |
 |---|---|
 | vllm | `0.32.0` |
-| vllm-neuron | `0.32.0.1.3.0` + `contrib/models/gemma4` (`gemma4-neuron` 0.1.0) from `jimburtoft/vllm-neuron` @ `d7ea951` |
+| vllm-neuron | `0.32.0.1.3.0` + `contrib/models/gemma4` (`gemma4-neuron` 0.1.0) from `jimburtoft/vllm-neuron` @ `b546fc2` |
 | transformers | `5.17.0` |
 | huggingface_hub | `1.33.0` (do not upgrade it: 2.x breaks transformers 5.17) |
 | nki | `0.8.0` |
@@ -298,11 +299,10 @@ vllm serve google/gemma-4-31B-it --served-model-name gemma4 --tensor-parallel-si
 
 ## 6. Serve Gemma 4 26B-A4B, E4B and E2B on one `trn2.3xlarge` (TP=4)
 
-E4B (for E2B, replace the checkpoint name, and the cache directory with `/data/cache/e2b`):
+E4B (for E2B, replace the checkpoint name):
 
 <!-- run: serve_e4b -->
 ```bash
-GEMMA4_SWA_PREFILL_KERNEL=stock VLLM_CACHE_ROOT=/data/cache/e4b \
 vllm serve google/gemma-4-E4B-it --served-model-name gemma4 --tensor-parallel-size 4 \
   --max-model-len 16384 --max-num-seqs 8 --max-num-batched-tokens 2048 --gpu-memory-utilization 0.85 \
   --no-enable-prefix-caching --async-scheduling --limit-mm-per-prompt '{"image":0,"audio":0}' \
@@ -322,17 +322,15 @@ vllm serve google/gemma-4-26B-A4B-it --served-model-name gemma4 --tensor-paralle
      "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
-- **E2B / E4B: keep `GEMMA4_SWA_PREFILL_KERNEL=stock`.** At `d7ea951` the contrib's default sliding-window prefill
-  kernel (`vendored`) loses information on these two models (512-token window) once a prompt is longer than one
-  prefill chunk: the serving check of step 7 misses the passcode at 3k to 16k tokens. The cause is the kernel's
-  section-skipping change (`G4_SWA_CTE_SKIP=0` alone also fixes it). With `stock` (the installed NKI Library kernel) it
-  passes 7/7 at 3k, 5k, 8k, 12k and 16k tokens, as does the Hugging Face reference on the same prompts. Gemma 3 1B
-  (also a 512-token window) needs the same setting. Gemma 4 31B and 26B-A4B (1024-token window) pass with the default
-  (checked up to 60k tokens); Gemma 3 4B / 12B / 27B (1024-token window) were not re-checked. This is a known issue at
-  `d7ea951`; the setting can go once a fixed commit is pinned here.
+- E2B / E4B (and Gemma 3 1B) have a 512-token sliding window. At `d7ea951`, the commit this page pinned first, the
+  contrib's default sliding-window prefill kernel lost part of every prefill chunk after the first one on these models,
+  so the serving check of step 7 missed the passcode at 3k to 16k tokens; the first version of this page therefore set
+  `GEMMA4_SWA_PREFILL_KERNEL=stock`. Fixed at `b546fc2`: with the default kernel E4B, E2B and Gemma 3 1B pass 7/7 at
+  3k, 5k, 8k, 12k and 16k tokens, with the same time to first token as `stock`. If you installed `d7ea951`, check out
+  `b546fc2`, reinstall (step 2) and start with an empty `VLLM_CACHE_ROOT`.
 - **Use a new `VLLM_CACHE_ROOT` when you change a `GEMMA4_*` switch.** The compile cache does not key on them: a server
-  started with `stock` after a default run reuses the default graphs (the log says `swa_kernel=stock`, the graphs are
-  not) and still fails the check.
+  started with a different switch after a default run reuses the default graphs (the log names the new setting, the
+  graphs are the old ones).
 - 26B-A4B needs `NEURON_LOGICAL_NC_CONFIG=2` (in the [environment](#environment-every-new-shell)): its MoE prefill
   kernel runs at LNC=2 only. The startup log prints one line such as `Gemma 4 MoE: 128 experts, top-8, ...
   prefill=auto decode=auto router=fp32`.
@@ -505,15 +503,24 @@ concurrent 1k-token requests (+1.4 % from 64 to 128: the plateau); with 4,000-to
 
 - The TP=4 63K median (16.0 s) is lower than the 19.3 s of the 30-request series in the table above: that series
   drifted upward over its run; both used the same recipe.
-- **What the run changed in this page:** with the contrib's defaults, E2B and E4B failed the serving check on prompts
-  longer than one prefill chunk (4/7 at 3k tokens, 5/7 at 16k), so step 6 now sets `GEMMA4_SWA_PREFILL_KERNEL=stock`
-  and its own `VLLM_CACHE_ROOT`. The rows above are that recipe. Two edits after the run, not re-run: the `ttft.py`
+- **What the run changed in this page:** with the contrib's defaults at `d7ea951`, E2B and E4B failed the serving check
+  on prompts longer than one prefill chunk (4/7 at 3k tokens, 5/7 at 16k). The E2B / E4B rows above were measured with
+  `GEMMA4_SWA_PREFILL_KERNEL=stock`. The kernel was fixed at `b546fc2` and this page re-pinned there (below). Two edits after the run, not re-run: the `ttft.py`
   download line got `curl -f` and an absolute path, and the `bench_tp8` loop prints one `c=...` line per level instead
   of two lines (same `vllm bench serve` command).
 - **Not run as written:** the swap block (the instances were started with a tool that had already made the same
   64 GB swap file; the block was run on a second 1 GB file instead, and worked); the `ttft.py` download (`ttft.py` was
   not published yet; the same file was copied to `~/ttft.py`); the Gemma 3 12B command (Gemma 3 1B was checked
   instead, see [Gemma 3](#gemma-3)); the `aws ec2 describe-images` lookup.
+
+**Re-run at `b546fc2` (2026-12-31, a fresh `trn2.3xlarge`, ap-southeast-4).** The install block (pin `b546fc2`), the
+E4B block of step 6 (default kernel, no `stock` line) and the check of step 7, copied out of this page as above:
+ready after 430 s cold, 7/7 at 16,029 tokens, and 7/7 at 3k, 5k, 8k and 12k as well; time to first token 0.086 /
+0.169 / 0.332 s at 1K / 4K / 8K. On the same host at `b546fc2` (default kernel): E2B, Gemma 3 1B, Gemma 4 31B (TP=4
+short-prompt recipe) and 26B-A4B 7/7 at 3k, 5k, 8k, 12k and 16k. Time to first token with the fixed kernel vs `stock`,
+same host: E4B equal (0.678 vs 0.681 s at 16K); Gemma 4 31B TP=4 0.771 / 1.576 / 3.467 s vs 0.791 / 1.615 / 3.553 s
+at 3K / 8K / 16K (-2.5 %). Greedy tokens identical to `stock` on all 11 accuracy-gate prompts for E4B and 31B; Hugging
+Face BF16 argmax agreement 526/528 on both (largest margin 0.125 / 0.25, near-ties).
 
 ### Start times
 
@@ -563,8 +570,9 @@ positions with the number of CPU threads. Method and per-configuration tables: c
 The same package serves the Gemma 3 text decoders (`Gemma3ForConditionalGeneration` checkpoints; the vision tower is
 not loaded): `google/gemma-3-4b-it`, `google/gemma-3-12b-it`, `google/gemma-3-27b-it`, and `google/gemma-3-1b-it` with
 `--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`. The checkpoints are gated (see step 3). For
-`gemma-3-1b-it` (512-token window) also set `GEMMA4_SWA_PREFILL_KERNEL=stock`, as for E2B / E4B in step 6 (verified
-on 2026-12-31: 7/7 at 3k-16k with `stock`, 4/7 with the default). The tested configuration, TP=4 on a `trn2.3xlarge`:
+`gemma-3-1b-it` (512-token window), the E2B / E4B note of step 6 applies: use `b546fc2` or later (verified on
+2026-12-31 with the step 6 command and the 1B checkpoint: 7/7 at 3k-16k; 4/7 at `d7ea951`). The tested configuration,
+TP=4 on a `trn2.3xlarge`:
 
 ```bash
 vllm serve google/gemma-3-12b-it --served-model-name gemma3 --tensor-parallel-size 4 \
@@ -586,7 +594,7 @@ Peak output tok/s at 1,024 / 128 with that configuration (2026-12-20, contrib RE
 |---|---|
 | `Failed to schedule neff execution. status=4 Allocation Failure` during serving (the server started) | The KV cache leaves too little device memory for the compiled graphs' run-time scratch space. Lower `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (for example 0.22 -> 0.15), or use fewer prefill buckets / decode batch sizes. |
 | `NCC_EOOM001` while compiling | The prefill bucket is too large for the TP degree (for example 16384 at TP=4). Use the buckets of this guide. |
-| E2B / E4B (or Gemma 3 1B) answer the long-prompt checks of step 7 with filler text or "I cannot provide a passcode" | Set `GEMMA4_SWA_PREFILL_KERNEL=stock` with a new `VLLM_CACHE_ROOT` (step 6). |
+| E2B / E4B (or Gemma 3 1B) answer the long-prompt checks of step 7 with filler text or "I cannot provide a passcode" | The contrib is older than `b546fc2` (`git -C ~/vllm-neuron-gemma4 log -1`): check out `b546fc2`, reinstall (step 2), and start with a new `VLLM_CACHE_ROOT` (see step 6). |
 | The first start takes 10-20 minutes | Expected: the cold compile (see [Start times](#start-times)). Run the server in `tmux`. Later starts use the compile cache. |
 | Compiler error with `Killed` / `F137` | Add swap (step 1). |
 | `No EFA device found at /sys/bus/pci/devices/...` | `export NEURON_SKIP_EFA_AFFINITY=1`. |
@@ -612,12 +620,12 @@ Peak output tok/s at 1,024 / 128 with that configuration (2026-12-20, contrib RE
   kernel for 26B-A4B (`GEMMA4_MOE_DECODE=sel`). Its static slot loop with out-of-range-skipped expert DMAs follows the
   pattern of TrnRT ([RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt), Apache-2.0).
 - Provenance of every vendored NKI Library kernel copy:
-  [src/kernels/README.md](https://github.com/jimburtoft/vllm-neuron/blob/d7ea951/contrib/models/gemma4/src/kernels/README.md).
+  [src/kernels/README.md](https://github.com/jimburtoft/vllm-neuron/blob/b546fc2/contrib/models/gemma4/src/kernels/README.md).
 
 ## References
 
 - Models: <https://huggingface.co/google/gemma-4-31B-it>, <https://huggingface.co/google/gemma-4-26B-A4B-it>,
   <https://huggingface.co/google/gemma-4-E4B-it>, <https://huggingface.co/google/gemma-4-E2B-it>
 - Contrib model (open PR): <https://github.com/vllm-project/vllm-neuron/pull/306>; code at the pinned commit:
-  <https://github.com/jimburtoft/vllm-neuron/tree/d7ea951/contrib/models/gemma4>
+  <https://github.com/jimburtoft/vllm-neuron/tree/b546fc2/contrib/models/gemma4>
 - vLLM Neuron documentation: <https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/>
