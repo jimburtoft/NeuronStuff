@@ -17,9 +17,9 @@ The model code is the vllm-neuron **contrib model `contrib/models/gemma4`**. The
 **[vllm-project/vllm-neuron#306](https://github.com/vllm-project/vllm-neuron/pull/306)**, an open pull request to the
 upstream repository. This guide installs it from the PR branch,
 [`jimburtoft/vllm-neuron@gemma4-e-variants-pr`](https://github.com/jimburtoft/vllm-neuron/tree/gemma4-e-variants-pr),
-**pinned to commit `b546fc2`** (the PR head on 2026-12-31), on top of the DLAMI's stock vllm-neuron
+**pinned to commit `ac31711`** (the PR head on 2026-12-31; the model code is the same as at `b546fc2`, the later commits change only the contrib README and `pyproject.toml` description), on top of the DLAMI's stock vllm-neuron
 `0.32.0.1.3.0`. The contrib README there has every setting, the accuracy method and the full measurements:
-**[contrib/models/gemma4/README.md](https://github.com/jimburtoft/vllm-neuron/blob/b546fc2/contrib/models/gemma4/README.md)**.
+**[contrib/models/gemma4/README.md](https://github.com/jimburtoft/vllm-neuron/blob/ac31711/contrib/models/gemma4/README.md)**.
 Vision and audio inputs are not implemented (text in, text out).
 
 The commands below were run as written on a fresh `trn2.3xlarge` and a fresh `trn2.48xlarge` from that DLAMI on
@@ -107,7 +107,7 @@ df -h /data
 ```bash
 source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
 git clone -b gemma4-e-variants-pr https://github.com/jimburtoft/vllm-neuron.git ~/vllm-neuron-gemma4
-cd ~/vllm-neuron-gemma4 && git checkout b546fc2
+cd ~/vllm-neuron-gemma4 && git checkout ac31711
 pip install -e contrib/models/gemma4
 cd ~
 ```
@@ -131,7 +131,7 @@ Versions in the environment (unchanged DLAMI packages):
 | Component | Version |
 |---|---|
 | vllm | `0.32.0` |
-| vllm-neuron | `0.32.0.1.3.0` + `contrib/models/gemma4` (`gemma4-neuron` 0.1.0) from `jimburtoft/vllm-neuron` @ `b546fc2` |
+| vllm-neuron | `0.32.0.1.3.0` + `contrib/models/gemma4` (`gemma4-neuron` 0.1.0) from `jimburtoft/vllm-neuron` @ `ac31711` (model code as at `b546fc2`) |
 | transformers | `5.17.0` |
 | huggingface_hub | `1.33.0` (do not upgrade it: 2.x breaks transformers 5.17) |
 | nki | `0.8.0` |
@@ -522,6 +522,12 @@ same host: E4B equal (0.678 vs 0.681 s at 16K); Gemma 4 31B TP=4 0.771 / 1.576 /
 at 3K / 8K / 16K (-2.5 %). Greedy tokens identical to `stock` on all 11 accuracy-gate prompts for E4B and 31B; Hugging
 Face BF16 argmax agreement 526/528 on both (largest margin 0.125 / 0.25, near-ties).
 
+**Re-pinned to `ac31711` (2026-12-31), documentation only.** The commits after `b546fc2` change only the contrib README
+(test list, compatibility matrix, integration results) and the `pyproject.toml` description; no model or kernel file
+changed, so the runs above apply unchanged and the guide was not re-run. At `ade7f76` (same code) the contrib's
+integration files all pass on a `trn2.48xlarge`: Gemma 4 31B (TP=4, 16, 32), E4B, E2B, 26B-A4B (default and
+`GEMMA4_MOE_DECODE=sel`) and Gemma 3 12B, 63 tests (contrib README, "Integration tests").
+
 ### Start times
 
 Time from `vllm serve` to a ready server (`Application startup complete`), measured in the verbatim run. Cold = empty
@@ -594,7 +600,7 @@ Peak output tok/s at 1,024 / 128 with that configuration (2026-12-20, contrib RE
 |---|---|
 | `Failed to schedule neff execution. status=4 Allocation Failure` during serving (the server started) | The KV cache leaves too little device memory for the compiled graphs' run-time scratch space. Lower `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` (for example 0.22 -> 0.15), or use fewer prefill buckets / decode batch sizes. |
 | `NCC_EOOM001` while compiling | The prefill bucket is too large for the TP degree (for example 16384 at TP=4). Use the buckets of this guide. |
-| E2B / E4B (or Gemma 3 1B) answer the long-prompt checks of step 7 with filler text or "I cannot provide a passcode" | The contrib is older than `b546fc2` (`git -C ~/vllm-neuron-gemma4 log -1`): check out `b546fc2`, reinstall (step 2), and start with a new `VLLM_CACHE_ROOT` (see step 6). |
+| E2B / E4B (or Gemma 3 1B) answer the long-prompt checks of step 7 with filler text or "I cannot provide a passcode" | The contrib is older than `b546fc2` (`git -C ~/vllm-neuron-gemma4 log -1`): check out `ac31711` (or any commit from `b546fc2` on), reinstall (step 2), and start with a new `VLLM_CACHE_ROOT` (see step 6). |
 | The first start takes 10-20 minutes | Expected: the cold compile (see [Start times](#start-times)). Run the server in `tmux`. Later starts use the compile cache. |
 | Compiler error with `Killed` / `F137` | Add swap (step 1). |
 | `No EFA device found at /sys/bus/pci/devices/...` | `export NEURON_SKIP_EFA_AFFINITY=1`. |
@@ -620,12 +626,12 @@ Peak output tok/s at 1,024 / 128 with that configuration (2026-12-20, contrib RE
   kernel for 26B-A4B (`GEMMA4_MOE_DECODE=sel`). Its static slot loop with out-of-range-skipped expert DMAs follows the
   pattern of TrnRT ([RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt), Apache-2.0).
 - Provenance of every vendored NKI Library kernel copy:
-  [src/kernels/README.md](https://github.com/jimburtoft/vllm-neuron/blob/b546fc2/contrib/models/gemma4/src/kernels/README.md).
+  [src/kernels/README.md](https://github.com/jimburtoft/vllm-neuron/blob/ac31711/contrib/models/gemma4/src/kernels/README.md).
 
 ## References
 
 - Models: <https://huggingface.co/google/gemma-4-31B-it>, <https://huggingface.co/google/gemma-4-26B-A4B-it>,
   <https://huggingface.co/google/gemma-4-E4B-it>, <https://huggingface.co/google/gemma-4-E2B-it>
 - Contrib model (open PR): <https://github.com/vllm-project/vllm-neuron/pull/306>; code at the pinned commit:
-  <https://github.com/jimburtoft/vllm-neuron/tree/b546fc2/contrib/models/gemma4>
+  <https://github.com/jimburtoft/vllm-neuron/tree/ac31711/contrib/models/gemma4>
 - vLLM Neuron documentation: <https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/>
