@@ -7,8 +7,8 @@ Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-G
 | DLAMI | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0* | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.x* |
 | vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.4.0 (Model Runner V2) | 0.29.0 / 0.29.0.1.2.0 |
 | Install | [`jimburtoft/vllm-neuron@muse-glimmer-0.32.1.4-v2`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32.1.4-v2): vllm-neuron 0.32.0.1.4.0 plus scheduler and runner changes (Model Runner V2), plus the model as a contrib package | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): vllm-neuron 0.29.0.1.2.0 plus the model and the same kinds of changes |
-| 128 / 128 peak output | **2,335 tok/s** | 1,919 tok/s |
-| 1024 / 1024 peak output | **2,381 tok/s** | not measured |
+| 128 / 128 peak output | **2,376 tok/s** | 1,919 tok/s |
+| 1024 / 1024 peak output | **2,416 tok/s** | not measured |
 | Single request, time per output token | **18.9 ms** | 18.9 ms |
 | GSM8K, chat, greedy | 96.1 % (all 1,319) | 93.0 % (200) |
 | Long context (32k, FP8 KV), DFlash | not yet | yes |
@@ -148,7 +148,7 @@ Measured on trn2.3xlarge with this config (`vllm bench serve`, random dataset, `
 | 2048 / 128 | 383 / 436 / 468 / **469** |
 | 2048 / 512 | 793 / 1,056 / 1,272 / **1,274** |
 
-- This table was measured before the branch raised the decode attention K-gather batch (`MUSE_GLIMMER_K_DMA_CAP`, default now 64; set 32 for the old behaviour). With 64, 128 / 128 peaks at 2,335 tok/s and 1024 / 1024 at 2,381 (TPOT at concurrency 128: 46.4 ms instead of 47.7); GSM8K-1319 96.2 %.
+- This table was measured before the branch raised the decode attention K-gather batch (`MUSE_GLIMMER_K_DMA_CAP`, default now 64; set 32 for the old behaviour). With 64 and the two later decode-attention changes now on by default (`MUSE_GLIMMER_ATTN_VACT_GROUP`, `MUSE_GLIMMER_ATTN_VIDX_EARLY`), 128 / 128 peaks at 2,376 tok/s, 1024 / 1024 at 2,416 and 2048 / 512 at 1,301 (TPOT at concurrency 128: 45.8 ms instead of 47.7); GSM8K-1319 96.1 %.
 - Time per output token at concurrency 1 / 16 / 32 (128 / 512): 18.9 / 22.5 / 25.7 ms.
 - GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %.
 - **`MUSE_GLIMMER_MLP_TKG=dr`** quantizes the decode MLP activations to FP8 per token. On GSM8K-1319 it scored 96.1 % against 96.4 % without it (no significant difference, paired test). Unset it for the closest match to the BF16-activation MLP; peak throughput is about 9 % lower.
