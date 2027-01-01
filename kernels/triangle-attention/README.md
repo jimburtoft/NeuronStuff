@@ -1,10 +1,10 @@
 # Triangle attention and triangle multiplication on Trainium: how efficiently they run
 
-[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.3.1) provides NKI kernels for the
+[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.4.0) provides NKI kernels for the
 two pair-stack operations of AlphaFold-family structure models (Boltz-2, AlphaFold 3, OpenFold):
 
 - **Triangle attention** (Algorithms 13 / 14): a packed forward kernel that puts 4 pair rows on the Tensor Engine at
-  once (up to 512 tokens), a modified NKI Library flash-attention kernel above that, and a backward kernel that also
+  once (up to 1,152 tokens), a modified NKI Library flash-attention kernel above that, and a backward kernel that also
   returns the gradient of the bias shared by all rows of a head.
 - **Triangle multiplication** (Algorithms 11 / 12): a channel-major forward (batched matmul between compiled
   prologue and epilogue) and a backward kernel that computes both input gradients in one launch.
@@ -20,20 +20,20 @@ bf16 per logical NeuronCore on both.
 
 | kernel | tokens | trn2 latency | trn2 useful MFU | trn3 latency | trn3 useful MFU | bound by |
 |---|---:|---:|---:|---:|---:|---|
-| Triangle attention, forward | 384 | 0.73 ms | 5.1% | 0.51 ms | 6.8% | Vector / Scalar engines (softmax) |
-| Triangle attention, forward | 704 | 2.47 ms | 4.4% | 1.92 ms | 5.9% | Vector / Scalar engines (softmax) |
-| Triangle attention, forward | 1024 | 3.26 ms | 7.1% | 2.89 ms | 8.0% | Vector / Scalar engines (softmax) |
-| Triangle attention, backward | 384 | 0.80 ms | 11.9% | 0.71 ms | 9.9% * | Vector engine (dS, bias gradient) |
-| Triangle attention, backward | 704 | 2.11 ms | 13.5% | 1.72 ms | 17.0% | Vector engine (dS, bias gradient) |
-| Triangle attention, backward | 1024 | 3.79 ms | 15.1% | 2.88 ms | 20.4% | Vector engine (dS, bias gradient) |
-| Triangle multiplication, backward | 384 | 0.45 ms | 53.5% | 0.39 ms | 70.7% | Tensor engine |
-| Triangle multiplication, backward | 704 | 1.72 ms | 71.8% | 1.80 ms | 68.9% | Tensor engine |
-| Triangle multiplication, backward | 1024 | 4.01 ms | 90.3% | 4.17 ms | 86.8% | Tensor engine |
-| LayerNorm + projections, backward | 384 | 1.76 ms | 15.2% | 1.27 ms | 14.1% * | Tensor + Scalar engines |
-| LayerNorm + projections, backward | 704 | 5.58 ms | 15.5% | 3.85 ms | 22.6% | Tensor + Scalar engines |
+| Triangle attention, forward | 384 | 0.53 ms | 7.7% | 0.40 ms | 7.6% * | Tensor engine (small 32-row matmuls) + Vector engine |
+| Triangle attention, forward | 704 | 1.64 ms | 6.8% | 1.37 ms | 8.4% | Tensor engine (small 32-row matmuls) + Vector engine |
+| Triangle attention, forward | 1024 | 2.70 ms | 8.9% | 1.96 ms | 12.1% | Tensor engine (small 32-row matmuls) + Vector engine |
+| Triangle attention, backward | 384 | 0.74 ms | 13.8% | 0.64 ms | 16.8% | Vector engine (dS, bias gradient) |
+| Triangle attention, backward | 704 | 1.90 ms | 15.0% | 1.58 ms | 18.7% | Vector engine (dS, bias gradient) |
+| Triangle attention, backward | 1024 | 2.91 ms | 20.6% | 2.80 ms | 20.8% | Vector engine (dS, bias gradient) |
+| Triangle multiplication, backward | 384 | 0.45 ms | 53.8% | 0.38 ms | 48.0% * | Tensor engine |
+| Triangle multiplication, backward | 704 | 1.71 ms | 71.9% | 1.78 ms | 63.6% * | Tensor engine |
+| Triangle multiplication, backward | 1024 | 4.01 ms | 90.3% | 4.17 ms | 83.7% * | Tensor engine |
+| LayerNorm + projections, backward | 384 | 1.76 ms | 15.3% | 1.26 ms | 19.6% * | Tensor + Scalar engines |
+| LayerNorm + projections, backward | 704 | 5.59 ms | 15.5% | 3.85 ms | 22.5% | Tensor + Scalar engines |
 
-\* Single profiled execution slower than the timed median on trn3; from the wall-clock median these are 11% and
-20%. Full tables (192-1,024 tokens, HFU, per-engine utilisation): [BENCHMARKS.md](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels/blob/main/BENCHMARKS.md).
+\* On trn3 the single profiled execution for these rows ran slower than the timed median; the figure shown is from
+the wall-clock median (a lower bound). Full tables (192-1,024 tokens, HFU, per-engine utilisation): [BENCHMARKS.md](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels/blob/main/BENCHMARKS.md).
 
 ## Reading the numbers
 
@@ -46,9 +46,13 @@ bf16 per logical NeuronCore on both.
   kernels push that elementwise work down (4 rows packed per Tensor Engine pass, the bias added by matmul instead of
   the Vector Engine, bf16 pre-sums for the bias gradient). The useful-MFU figure is low because the operation itself
   has little matrix work, not because the matrix units sit idle without reason.
-- **trn3 helps the attention kernels most.** Its Vector Engine clock is 25% higher than trn2's, and the attention
-  backward is 1.2-1.3x faster at 704-1,024 tokens. The Tensor-Engine-bound triangle-multiplication backward runs
-  about the same (within 4%), as the Tensor Engine peak is unchanged.
+- **trn3 helps the attention kernels most.** Its Vector Engine clock is 25% higher than trn2's: the attention forward
+  is 1.2-1.4x faster at 704-1,024 tokens, the backward 1.2x at 704. The Tensor-Engine-bound triangle-multiplication
+  backward runs about the same (within 4%), as the Tensor Engine peak is unchanged.
+- **1.4.0** made the attention kernels 1.1-1.5x faster than 1.3.x on trn2 (forward 2.47 -> 1.64 ms and backward
+  2.11 -> 1.90 ms at 704 tokens) with identical outputs, by removing per-block DMA transposes that serialised the
+  output matmuls, folding small Vector operations into larger ones, and moving a Vector-only accumulation to the idle
+  GpSimd engine.
 
 At the module level (Boltz-2 weights, trn2, against the stock modules on the same device) the package README reports
 2.0-4.1x faster triangle-attention modules for inference at 384-1,024 tokens, 1.4-2.6x for triangle multiplication,
