@@ -1,6 +1,6 @@
 # Triangle attention and triangle multiplication on Trainium: how efficiently they run
 
-[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.4.0) provides NKI kernels for the
+[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.4.1) provides NKI kernels for the
 two pair-stack operations of AlphaFold-family structure models (Boltz-2, AlphaFold 3, OpenFold):
 
 - **Triangle attention** (Algorithms 13 / 14): a packed forward kernel that puts 4 pair rows on the Tensor Engine at
