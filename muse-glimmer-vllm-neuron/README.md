@@ -7,10 +7,10 @@ Serve [`meta-models/Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-G
 | DLAMI | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0* | *Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.x* |
 | vLLM / vllm-neuron | 0.32.0 / 0.32.0.1.4.0 (Model Runner V2) | 0.29.0 / 0.29.0.1.2.0 |
 | Install | [`jimburtoft/vllm-neuron@muse-glimmer-0.32.1.4-v2`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32.1.4-v2): vllm-neuron 0.32.0.1.4.0 plus scheduler and runner changes (Model Runner V2), plus the model as a contrib package | [`jimburtoft/vllm-neuron@contrib/muse-glimmer-0.29`](https://github.com/jimburtoft/vllm-neuron/tree/contrib/muse-glimmer-0.29): vllm-neuron 0.29.0.1.2.0 plus the model and the same kinds of changes |
-| 128 / 128 peak output | **2,376 tok/s** | 1,919 tok/s |
+| 128 / 128 peak output | **2,367 tok/s** | 1,919 tok/s |
 | 1024 / 1024 peak output | **2,416 tok/s** | not measured |
-| Single request, time per output token | **18.9 ms** | 18.9 ms |
-| GSM8K, chat, greedy | 96.1 % (all 1,319) | 93.0 % (200) |
+| Single request, time per output token | **18.8 ms** | 18.9 ms |
+| GSM8K, chat, greedy | 96.0 % (all 1,319) | 93.0 % (200) |
 | Long context (32k, FP8 KV), DFlash | not yet | yes |
 
 Both branches add the same scheduler features to vllm-neuron, all opt-in through environment variables:
@@ -63,7 +63,7 @@ python -c "import vllm_neuron, muse_glimmer_neuron, os; from vllm_neuron import 
 
 - **`--force-reinstall`** makes sure the branch replaces the DLAMI's vllm-neuron 0.32.0.1.3.0. The branch is based on the vllm-neuron `v0.32.0.1.4.0` tag, which uses the same vLLM 0.32.0.
 - **`--no-deps`** keeps the DLAMI's pinned torch, vllm and nki.
-- The previous path A branch, [`muse-glimmer-0.32-full`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32-full) (vllm-neuron 0.32.0.1.3.0, Model Runner V1), still works with the same serve command minus `VLLM_USE_V2_MODEL_RUNNER`; it is 4-5 % faster on 128-token prompts and equal elsewhere.
+- The previous path A branch, [`muse-glimmer-0.32-full`](https://github.com/jimburtoft/vllm-neuron/tree/muse-glimmer-0.32-full) (vllm-neuron 0.32.0.1.3.0, Model Runner V1), still works with the same serve command minus `VLLM_USE_V2_MODEL_RUNNER`; the V2 branch is now equal or faster on every shape (128-token prompts within 1 %, the others 1-3 % faster).
 - The second `pip install` adds the model as a vLLM plugin (`muse_glimmer_neuron`). It is the contrib folder of [vllm-project/vllm-neuron#292](https://github.com/vllm-project/vllm-neuron/pull/292).
 
 ### Path B: SDK 2.33
@@ -141,16 +141,16 @@ Measured on trn2.3xlarge with this config (`vllm bench serve`, random dataset, `
 
 | Workload (in / out tokens) | Output tok/s at concurrency 32 / 64 / 128 / 256 |
 |---|---|
-| 128 / 128 | 1,079 / 1,648 / 2,258 / **2,287** |
-| 128 / 512 | 1,216 / 1,976 / 2,925 / **2,935** |
-| 1024 / 256 | 802 / 1,079 / 1,307 / **1,308** |
-| 1024 / 1024 | 1,097 / 1,691 / 2,324 / **2,329** |
-| 2048 / 128 | 383 / 436 / 468 / **469** |
-| 2048 / 512 | 793 / 1,056 / 1,272 / **1,274** |
+| 128 / 128 | 1,086 / 1,671 / 2,327 / **2,367** |
+| 128 / 512 | 1,231 / 2,008 / 3,045 / **3,057** |
+| 1024 / 256 | 805 / 1,085 / 1,325 / **1,328** |
+| 1024 / 1024 | 1,108 / 1,716 / 2,406 / **2,416** |
+| 2048 / 128 | 383 / 436 / 469 / **470** |
+| 2048 / 512 | 798 / 1,067 / 1,290 / **1,291** |
 
-- This table was measured before the branch raised the decode attention K-gather batch (`MUSE_GLIMMER_K_DMA_CAP`, default now 64; set 32 for the old behaviour). With 64 and the two later decode-attention changes now on by default (`MUSE_GLIMMER_ATTN_VACT_GROUP`, `MUSE_GLIMMER_ATTN_VIDX_EARLY`), 128 / 128 peaks at 2,376 tok/s, 1024 / 1024 at 2,416 and 2048 / 512 at 1,301 (TPOT at concurrency 128: 45.8 ms instead of 47.7); GSM8K-1319 96.1 %.
-- Time per output token at concurrency 1 / 16 / 32 (128 / 512): 18.9 / 22.5 / 25.7 ms.
-- GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.1 %.
+- Measured with the branch defaults: decode attention K-gather batch 64 (`MUSE_GLIMMER_K_DMA_CAP`; 32 = the nki-library value) and grouped active-KV writes + early V index table (`MUSE_GLIMMER_ATTN_VACT_GROUP`, `MUSE_GLIMMER_ATTN_VIDX_EARLY`; 0 turns either off).
+- Time per output token at concurrency 1 / 16 / 32: 18.8 / 23.2 / 27.3 ms.
+- GSM8K (all 1,319 test questions, chat, greedy, at 64 concurrent): 96.0 %.
 - **`MUSE_GLIMMER_MLP_TKG=dr`** quantizes the decode MLP activations to FP8 per token. On GSM8K-1319 it scored 96.1 % against 96.4 % without it (no significant difference, paired test). Unset it for the closest match to the BF16-activation MLP; peak throughput is about 9 % lower.
 - **`decode_context_length_buckets` [1024, 2048, 4096]** lets short contexts skip the full 4096-token KV read in the full-attention layers (+8 % peak). A longer list does not fit device memory at this KV cap.
 
@@ -325,14 +325,14 @@ Greedy output was compared with Hugging Face transformers in BF16 on 66 prompts 
 
 | Config | Prompts with all 16 tokens equal to HF |
 |---|---|
-| FP8 MLP + FP8 KV + FP8 decode-MLP activations (path A, recommended) | 60/66 (57/66 on the Model Runner V1 branch) |
+| FP8 MLP + FP8 KV + FP8 decode-MLP activations (path A, recommended) | 58/66 (57-60/66 across runs; step-0 top-1 66/66) |
 | FP8 MLP + FP8 KV (released plugin + model package) | 58/66 |
 | BF16 (path B) | 66/66 |
 | FP8 MLP (path B) | 61-63/66 |
 | FP8 MLP + FP8 KV (path B) | 58-59/66 |
 
 - The prompt token ids and the first generated token matched HF on every prompt in every config.
-- Every divergence was a near-tie: HF's top two tokens were within the FP8 noise. The path A recommended config quantizes the decode MLP activations to FP8 too (`MUSE_GLIMMER_MLP_TKG=dr`); its 6 divergences are all near-ties, and its GSM8K (1,319 questions) is within 0.3 points of the BF16-activation MLP.
+- Every divergence was a near-tie: HF's top two tokens were within the FP8 noise. The path A recommended config quantizes the decode MLP activations to FP8 too (`MUSE_GLIMMER_MLP_TKG=dr`); its 8 divergences are all near-ties, and its GSM8K (1,319 questions) is within 0.3 points of the BF16-activation MLP.
 - FP8 is close to BF16 but not identical, so run a task-level eval on your data before relying on it.
 - With packed prefill on (path A recommended config, path B as well), greedy output under concurrent load is not bit-reproducible between runs; see "Packed prefill and reproducibility" in 5A.
 
