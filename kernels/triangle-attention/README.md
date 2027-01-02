@@ -1,6 +1,6 @@
 # Triangle attention and triangle multiplication on Trainium: how efficiently they run
 
-[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.4.1) provides NKI kernels for the
+[`jburtoft/triangle-attention-neuron-kernels`](https://huggingface.co/kernels/jburtoft/triangle-attention-neuron-kernels) (HF Kernel Hub, version 1.4.2) provides NKI kernels for the
 two pair-stack operations of AlphaFold-family structure models (Boltz-2, AlphaFold 3, OpenFold):
 
 - **Triangle attention** (Algorithms 13 / 14): a packed forward kernel that puts 4 pair rows on the Tensor Engine at
@@ -54,9 +54,13 @@ the wall-clock median (a lower bound). Full tables (192-1,024 tokens, HFU, per-e
   output matmuls, folding small Vector operations into larger ones, and moving a Vector-only accumulation to the idle
   GpSimd engine.
 
-At the module level (Boltz-2 weights, trn2, against the stock modules on the same device) the package README reports
-2.0-4.1x faster triangle-attention modules for inference at 384-1,024 tokens, 1.4-2.6x for triangle multiplication,
-and 2.0-2.8x (attention) / 1.3-1.4x (multiplication) for training forward + backward at 384-704 tokens.
+At the module level (Boltz-2 weights, trn2, SDK 2.34, package 1.4.2, each module compiled as one graph against the
+stock module compiled the same way), triangle-attention modules are 1.8-2.9x faster for inference at 384-1,024 tokens
+(the triangle-multiplication split is 1.2-150x faster than the stock one-graph compilation, which lowers the
+contraction badly up to 704 tokens). For training forward + backward the attention modules are 2.0-3.0x faster than
+stock eager autograd and triangle multiplication 1.3-1.4x. In a full Boltz-2 prediction on one logical NeuronCore,
+8EIL (192 tokens) takes 24 s instead of 35 s and 8CPK (384 tokens) 41 s instead of 66 s, with unchanged accuracy
+against crystal structures. Details: the package README.
 
 ## Re-run it
 
